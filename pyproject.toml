@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "line-ai-notebook"
+version = "0.1.0"
+description = "Private LINE notebook backed by Telegram storage and Gemini search."
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.116,<1",
+  "uvicorn[standard]>=0.35,<1",
+  "httpx>=0.28,<1",
+  "pydantic>=2.11,<3",
+  "pydantic-settings>=2.10,<3",
+  "google-genai>=2,<3",
+  "itsdangerous>=2.2,<3",
+  "PyMuPDF>=1.26,<2",
+  "python-docx>=1.2,<2",
+  "openpyxl>=3.1,<4",
+  "python-pptx>=1.0,<2",
+  "Pillow>=11,<13",
+  "python-multipart>=0.0.20,<1",
+  "psycopg[binary,pool]>=3.2,<4",
+  "pgvector>=0.3,<1",
+  "tzdata>=2025.2; platform_system == 'Windows'",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.4,<9",
+  "pytest-asyncio>=1.1,<2",
+  "ruff>=0.12,<1",
+]
+local-embedding = [
+  "sentence-transformers>=3,<6",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+exclude = ["build", ".venv", ".tmp-tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

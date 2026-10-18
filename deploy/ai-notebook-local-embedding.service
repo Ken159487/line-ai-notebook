@@ -1,0 +1,40 @@
+[Unit]
+Description=LINE AI Notebook local embedding model
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ai-notebook
+Group=ai-notebook
+WorkingDirectory=/opt/ai-notebook
+Environment=LOCAL_EMBEDDING_MODEL=multilingual-e5-small
+Environment=LOCAL_EMBEDDING_DIMENSIONS=384
+Environment=LOCAL_EMBEDDING_DEVICE=cpu
+Environment=LOCAL_EMBEDDING_THREADS=2
+Environment=OMP_NUM_THREADS=2
+Environment=MKL_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=TOKENIZERS_PARALLELISM=false
+Environment=HF_HOME=/opt/ai-notebook/models
+Environment=TRANSFORMERS_CACHE=/opt/ai-notebook/models/transformers
+Environment=TORCH_HOME=/opt/ai-notebook/models/torch
+ExecStart=/opt/ai-notebook/.venv-local-embedding/bin/python -m uvicorn \
+    app.local_embedding_server:app --host 127.0.0.1 --port 8801
+Restart=on-failure
+RestartSec=5
+CPUQuota=220%
+CPUWeight=20
+Nice=10
+IOWeight=50
+MemoryHigh=1536M
+MemoryMax=2048M
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/ai-notebook/models
+ReadOnlyPaths=/opt/ai-notebook
+
+[Install]
+WantedBy=multi-user.target

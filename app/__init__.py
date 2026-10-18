@@ -1,0 +1,2 @@
+"""LINE AI notebook application."""
+
