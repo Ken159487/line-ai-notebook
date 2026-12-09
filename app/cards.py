@@ -11,8 +11,12 @@ preview, chat list), what the conversation history stores, and what is sent
 instead whenever a card cannot be: a mention in a group, a card that is too
 large, LINE rejecting it.
 
-r109: each kind of card has its own colour (CARD_COLOURS); THEME reads the
-colours of the card being built.
+r174: the cards follow the Apple design system the user asked for
+(2026-11-29, styles.refero.design), on its dark surfaces -- a white card
+glared in LINE's dark mode: a carbon card, light type, hairlines, one blue
+for actions, pill buttons, no shadows. Each kind of card keeps a colour of
+its own as the deep circle behind its icon (WASHES); THEME reads the colours
+of the card being built.
 
 Buttons are LINE "message" actions: tapping one sends a short command such
 as 「…」 as the user, so it goes through the ordinary text
@@ -42,99 +46,55 @@ MAX_CARD_BYTES = 24_000
 # one-line text reply.
 MAX_BODY_CHARS = 2_000
 
-# r125: the cards' look v4, 「…」 picked by the user (2026-10-04)
-# from the canvas 「…」, after they found every card too
-# washed out: deep jewel tones, white type, a translucent icon tile, pill
-# buttons, values in a darker inset. 刪除 is charcoal with one red action so
-# it never reads as 提醒. White text is 6:1 or better on every colour.
-# Related cards share a colour: 提醒 and 時間到, 照片 and 找照片, a link and
-# its 摘要.
-CARD_COLOURS = {
-    "note": "#1E4A94",  # 藍寶石
-    "link": "#0E6A70",  # 孔雀綠
-    "photo": "#5A3DA6",  # 紫水晶
-    "file": "#82531A",  # 古銅
-    "reminder": "#AD1F4E",  # 石榴紅
-    "found": "#11703F",  # 祖母綠
-    "not_found": "#45505F",  # 石墨
-    "delete": "#2E3138",  # 炭黑
-    # r136: 記帳 is the one light card, vivid gold with dark ink -- the
-    # user's pick (2026-10-15, 「…」). No other card is yellow.
-    "ledger": "#F5B400",  # 金黃
-}
-# The ink of the light cards: text, and the washes over them.
-INK = "#1C1A14"
-LIGHT_CARDS = frozenset({"ledger"})
-# The one red: 確定刪除's button and the trash tile (white on it is 4.76:1).
+# r174: the system's tokens. LINE Flex cannot set a font or letter spacing
+# and has only regular and bold; on an iPhone its face is SF already. Nor can
+# a card follow the phone's light or dark mode: it is one card for both, and
+# the user found the white one too bright in the dark (2026-11-29).
+CARD = "#1D1D1F"  # Carbon
+FROST = "#F5F5F7"  # text
+ASH = "#A1A1A6"  # secondary text: 4.5:1 or better on CARD and SURFACE
+HAIRLINE = "#424245"
+SURFACE = "#2C2C2E"  # what opens, is copied or is quoted
+TRACK = "#48484A"  # the track under a bar
+# Filled buttons only.
+APPLE_BLUE = "#0071E3"
+ON_FILL = "#FFFFFF"
+# Outlined buttons and links: the system's blue for dark surfaces.
+SIGNAL_BLUE = "#2997FF"
+# Not in the system, kept on purpose: 確定刪除 cannot be undone, so it must
+# not look like every other blue button.
 ALERT = "#D6343B"
-
-
-def _mix(colour: str, other: str, share: float) -> str:
-    channels = (
-        round(int(colour[i : i + 2], 16) * (1 - share) + int(other[i : i + 2], 16) * share)
-        for i in (1, 3, 5)
-    )
-    return "#" + "".join(f"{value:02X}" for value in channels)
-
-
-def _luminance(colour: str) -> float:
-    channels = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
-    linear = [c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in channels]
-    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
-
-
-def contrast(a: str, b: str) -> float:
-    light, dark = sorted((_luminance(a), _luminance(b)), reverse=True)
-    return (light + 0.05) / (dark + 0.05)
+# The deep circle behind each kind's icon. Related cards share one: 提醒 and
+# 時間到, 照片 and 找照片, a link and its 摘要.
+WASHES = {
+    "note": "#353470",  # 靛藍
+    "link": "#13504C",  # 青綠
+    "photo": "#4B2F6B",  # 紫
+    "file": "#5A4026",  # 駝
+    "reminder": "#0D486E",  # 天藍
+    "found": "#25502A",  # 綠
+    "not_found": SURFACE,
+    "delete": "#552327",  # 紅
+    "ledger": "#5C4A08",  # 黃
+}
 
 
 def theme_for(kind: str) -> dict[str, str]:
-    """The colours of one kind of card, all derived from its card colour.
-    Secondary text is lightened until it reads at 4.5:1 or better."""
+    """The colours of one kind of card: the same everywhere but its wash."""
 
-    card = CARD_COLOURS[kind]
-    if kind in LIGHT_CARDS:
-        return _light_theme(card)
-    share = 0.78
-    while contrast(_mix(card, "#FFFFFF", share), card) < 4.5 and share < 1:
-        share = round(share + 0.01, 2)
     return {
-        "card": card,
-        "inset": _mix(card, "#000000", 0.18),
-        "line": _mix(card, "#FFFFFF", 0.14),
-        "outline": _mix(card, "#FFFFFF", 0.45),
-        "text": "#FFFFFF",
-        "muted": _mix(card, "#FFFFFF", share),
+        "card": CARD,
+        "text": FROST,
+        "muted": ASH,
+        "line": HAIRLINE,
+        "inset": SURFACE,
+        "track": TRACK,
+        "action": APPLE_BLUE,
+        "link": SIGNAL_BLUE,
+        "on_action": ON_FILL,
         "danger": ALERT,
-        # LINE colours take #RRGGBBAA: a white wash over the card colour.
-        "tile": "#FFFFFF29",
-        "pill": "#FFFFFF24",
-        "alert_tile": f"{ALERT}38",
-    }
-
-
-def _light_theme(card: str) -> dict[str, str]:
-    """r136: a light card in the canvas 「…」: ink text, washes of
-    ink (as solid colours: the wash over the card) and a dark primary button
-    with the card's colour as its label."""
-
-    inset = _mix(card, INK, 0.09)
-    share = 0.74
-    while min(contrast(_mix(card, INK, share), card),
-              contrast(_mix(card, INK, share), inset)) < 4.5 and share < 1:
-        share = round(share + 0.01, 2)
-    return {
-        "card": card,
-        "inset": inset,
-        "line": _mix(card, INK, 0.16),
-        "outline": _mix(card, INK, 0.45),
-        "text": INK,
-        "muted": _mix(card, INK, share),
-        "danger": ALERT,
-        "tile": _mix(card, INK, 0.12),
-        "pill": _mix(card, INK, 0.10),
-        "alert_tile": f"{ALERT}38",
-        "track": _mix(card, INK, 0.16),
+        "tile": WASHES[kind],
+        "alert_tile": WASHES["delete"],
     }
 
 
@@ -177,7 +137,7 @@ def _themed(kind: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
 
 
 # Bump when an icon file changes: LINE caches images by URL.
-ICON_VERSION = "5"
+ICON_VERSION = "6"
 # r105: the tile icon moves once when the card appears (APNG, num_plays 1).
 # LINE plays at most 10 animated images per message, so a carousel must not
 # animate every bubble. False shows the same icons still.
@@ -194,9 +154,12 @@ CARD_COMMAND_RE = re.compile(
 POSTBACK_PREFIX = "nota:"
 # r107 adds the 「…」 card's buttons: 10 分鐘後 / 1 小時後 carry the
 # reminder's words (LINE postback data holds up to 300 characters), and
-# 知道了 only acknowledges. r130: 加入行事曆 (calendar:<reminder id>).
+# 知道了 only acknowledges. r130: 加入行事曆 (calendar:<reminder id>). r139:
+# 從行事曆移除 (uncalendar:<reminder id>). r143: 不對？ (wrong:<kind>:<id>).
 _POSTBACK_RE = re.compile(
-    r"nota:(?:(reschedule|calendar):(\d{1,9})|(snooze):(10|60):(.{1,200})|(ack))", re.S
+    r"nota:(?:(reschedule|calendar|uncalendar):(\d{1,9})|(snooze):(10|60):(.{1,200})|(ack)"
+    r"|(wrong):(note|reminder|search|list|ledger):(\d{1,9}))",
+    re.S,
 )
 MAX_POSTBACK_DATA = 300
 MAX_CAROUSEL_BYTES = 45_000
@@ -237,8 +200,8 @@ def pick_time(label: str, data: str, *, initial: str, minimum: str) -> Action:
     return Action(label, "datetime", data, "primary", initial, minimum)
 
 
-def copy(label: str, text: str) -> Action:
-    return Action(label, "clipboard", text)
+def copy(label: str, text: str, tone: Tone = "normal") -> Action:
+    return Action(label, "clipboard", text, tone)
 
 
 def send_back(label: str, data: str, display: str, tone: Tone = "normal") -> Action:
@@ -275,9 +238,30 @@ def calendar_data(reminder_id: int) -> str:
     return f"{POSTBACK_PREFIX}calendar:{reminder_id}"
 
 
+def uncalendar_data(reminder_id: int) -> str:
+    return f"{POSTBACK_PREFIX}uncalendar:{reminder_id}"
+
+
+def wrong_data(kind: str, item_id: int) -> str:
+    """r143: 「…」 under a card. `kind` is what the card was about (note,
+    reminder, search, list, ledger); the number is its note, reminder or
+    ledger entry, 0 for a search or a list."""
+
+    return f"{POSTBACK_PREFIX}wrong:{kind}:{item_id}"
+
+
+def calendar_button(reminder_id: int, *, added: bool) -> Action:
+    """…"""
+
+    if added:
+        return send_back("從行事曆移除", uncalendar_data(reminder_id), "從行事曆移除")
+    return send_back("加入行事曆", calendar_data(reminder_id), "加入行事曆")
+
+
 def parse_postback(data: str) -> tuple[str, int, str] | None:
     """(action, number, words): ("reschedule", reminder id, ""), ("calendar",
-    reminder id, ""), ("snooze", minutes, the reminder's words) or ("ack", 0, "")."""
+    reminder id, ""), ("uncalendar", reminder id, ""), ("snooze", minutes, the
+    reminder's words), ("wrong", item id, its kind) or ("ack", 0, "")."""
 
     match = _POSTBACK_RE.fullmatch(data.strip())
     if match is None:
@@ -286,6 +270,8 @@ def parse_postback(data: str) -> tuple[str, int, str] | None:
         return (match.group(1), int(match.group(2)), "")
     if match.group(3):
         return (match.group(3), int(match.group(4)), match.group(5).strip())
+    if match.group(7):
+        return ("wrong", int(match.group(9)), match.group(8))
     return ("ack", 0, "")
 
 
@@ -366,9 +352,9 @@ def _action(action: Action) -> dict[str, Any]:
 
 
 def _tile(
-    icon: str, background: str, *, size: int = 36, outline: bool = False
+    icon: str, background: str, *, size: int = 48, outline: bool = False
 ) -> dict[str, Any]:
-    glyph = round(size * 0.56)
+    glyph = round(size * 0.5)
     image: dict[str, Any] = {
         "type": "image", "url": icon, "size": f"{glyph}px", "aspectRatio": "1:1"
     }
@@ -380,43 +366,40 @@ def _tile(
         "flex": 0,
         "width": f"{size}px",
         "height": f"{size}px",
-        "cornerRadius": f"{round(size * 0.28)}px",
+        "cornerRadius": f"{size // 2}px",
         "backgroundColor": background,
         "justifyContent": "center",
         "alignItems": "center",
         "contents": [image],
     }
     if outline:
-        # 查不到: an outlined tile, empty like the result.
+        # 查不到: an outlined circle, empty like the result.
         tile["backgroundColor"] = THEME["card"]
-        tile["borderWidth"] = "2px"
-        tile["borderColor"] = THEME["muted"]
+        tile["borderWidth"] = "1px"
+        tile["borderColor"] = THEME["line"]
     return tile
 
 
 def _header(
     icon: str, title: str, meta: str = "", *, tile: str | None = None, outline: bool = False
 ) -> dict[str, Any]:
-    texts = [_text(title, size="16px", weight="bold", color=THEME["text"])]
+    """r174: the icon, the title and the small line under it, stacked on the
+    card's one left edge -- everything below starts there too."""
+
+    texts = [_text(title, size="21px", weight="bold", color=THEME["text"])]
     if meta:
         texts.append(_text(meta, size="12px", color=THEME["muted"]))
-    column = {
-        "type": "box",
-        "layout": "vertical",
-        "flex": 1,
-        "spacing": "2px",
-        "justifyContent": "center",
-        "contents": texts,
-    }
-    contents = [_tile(icon, tile or THEME["tile"], outline=outline), column] if icon else [column]
+    column = {"type": "box", "layout": "vertical", "spacing": "4px", "contents": texts}
+    contents = (
+        [_tile(icon, tile or THEME["tile"], outline=outline), column] if icon else [column]
+    )
     return {
         "type": "box",
-        "layout": "horizontal",
+        "layout": "vertical",
         "spacing": "12px",
-        "alignItems": "center",
-        "paddingTop": "20px",
-        "paddingStart": "20px",
-        "paddingEnd": "20px",
+        "paddingTop": "24px",
+        "paddingStart": "24px",
+        "paddingEnd": "24px",
         "contents": contents,
     }
 
@@ -427,15 +410,14 @@ def _section(*contents: dict[str, Any], top: str = "16px") -> dict[str, Any]:
         "layout": "vertical",
         "spacing": "12px",
         "paddingTop": top,
-        "paddingStart": "20px",
-        "paddingEnd": "20px",
+        "paddingStart": "24px",
+        "paddingEnd": "24px",
         "contents": list(contents),
     }
 
 
 def _chip(*labels: str) -> dict[str, Any]:
-    """Small rounded labels (「…」) side by side, each as wide as its
-    words."""
+    """Small pills (「…」) side by side, each as wide as its words."""
 
     chips: list[dict[str, Any]] = [
         {
@@ -443,11 +425,11 @@ def _chip(*labels: str) -> dict[str, Any]:
             "layout": "vertical",
             "flex": 0,
             "cornerRadius": "12px",
-            "backgroundColor": THEME["tile"],
+            "backgroundColor": THEME["inset"],
             "paddingTop": "4px",
             "paddingBottom": "4px",
-            "paddingStart": "10px",
-            "paddingEnd": "10px",
+            "paddingStart": "12px",
+            "paddingEnd": "12px",
             "contents": [_text(label, size="12px", color=THEME["text"], wrap=False)],
         }
         for label in labels
@@ -455,12 +437,12 @@ def _chip(*labels: str) -> dict[str, Any]:
     return {
         "type": "box",
         "layout": "horizontal",
-        "spacing": "6px",
+        "spacing": "8px",
         "contents": [*chips, {"type": "filler"}],
     }
 
 
-def _paragraph(value: str, size: str = "15px") -> dict[str, Any]:
+def _paragraph(value: str, size: str = "17px") -> dict[str, Any]:
     if len(value) > MAX_BODY_CHARS:
         value = value[: MAX_BODY_CHARS - 1] + "…"
     return _text(value, size=size, color=THEME["text"], lineSpacing="6px")
@@ -504,12 +486,12 @@ def _link_box(url: str, icon_base: str, subject: str = "", source: str = "") -> 
     rest = (parts.path.strip("/") + (f"?{parts.query}" if parts.query else "")) or "/"
     lines = (
         [
-            _text(subject, size="15px", weight="bold", color=THEME["text"], maxLines=2),
+            _text(subject, size="14px", weight="bold", color=THEME["text"], maxLines=2),
             _text(source or host, size="12px", color=THEME["muted"], maxLines=1),
         ]
         if subject
         else [
-            _text(host, size="15px", weight="bold", color=THEME["text"], maxLines=1),
+            _text(host, size="14px", weight="bold", color=THEME["text"], maxLines=1),
             _text(rest, size="12px", color=THEME["muted"], maxLines=1),
         ]
     )
@@ -517,7 +499,7 @@ def _link_box(url: str, icon_base: str, subject: str = "", source: str = "") -> 
         "type": "box",
         "layout": "vertical",
         "flex": 1,
-        "spacing": "2px",
+        "spacing": "4px",
         "contents": lines,
     }
     contents: list[dict[str, Any]] = [column]
@@ -537,8 +519,8 @@ def _link_box(url: str, icon_base: str, subject: str = "", source: str = "") -> 
         "spacing": "12px",
         "alignItems": "center",
         "backgroundColor": THEME["inset"],
-        "cornerRadius": "14px",
-        "paddingAll": "14px",
+        "cornerRadius": "8px",
+        "paddingAll": "12px",
         "contents": contents,
     }
     if _openable(url):
@@ -552,24 +534,24 @@ def _inset(*contents: dict[str, Any]) -> dict[str, Any]:
         "layout": "vertical",
         "spacing": "4px",
         "backgroundColor": THEME["inset"],
-        "cornerRadius": "12px",
-        "paddingAll": "14px",
+        "cornerRadius": "8px",
+        "paddingAll": "16px",
         "contents": list(contents),
     }
 
 
-def _pill(action: Action) -> dict[str, Any]:
-    """One button: the primary white with the card colour, 確定刪除 red,
-    the rest a light wash. 44px high, so it is easy to hit."""
+def _pill(action: Action, size: str = "17px") -> dict[str, Any]:
+    """One button, a 44px pill: the card's main action filled blue, 確定刪除
+    filled red, every other one outlined in link blue."""
 
+    outlined = action.tone not in {"primary", "danger_primary"}
     if action.tone == "danger_primary":
-        background, colour = THEME["danger"], THEME["text"]
+        background, colour = THEME["danger"], THEME["on_action"]
     elif action.tone == "primary":
-        background, colour = THEME["text"], THEME["card"]
+        background, colour = THEME["action"], THEME["on_action"]
     else:
-        background, colour = THEME["pill"], THEME["text"]
-    strong = action.tone in {"primary", "danger_primary"}
-    return {
+        background, colour = THEME["card"], THEME["link"]
+    pill: dict[str, Any] = {
         "type": "box",
         "layout": "vertical",
         "flex": 1,
@@ -577,18 +559,24 @@ def _pill(action: Action) -> dict[str, Any]:
         "cornerRadius": "22px",
         "backgroundColor": background,
         "justifyContent": "center",
+        "paddingStart": "8px",
+        "paddingEnd": "8px",
         "action": _action(action),
         "contents": [
             _text(
                 action.label,
-                size="14px",
+                size=size,
                 align="center",
                 color=colour,
-                weight="bold" if strong else "regular",
                 wrap=False,
+                adjustMode="shrink-to-fit",
             )
         ],
     }
+    if outlined:
+        pill["borderWidth"] = "1px"
+        pill["borderColor"] = THEME["link"]
+    return pill
 
 
 def _footer(actions: list[Action], more: list[Action] | None = None) -> list[dict[str, Any]]:
@@ -606,19 +594,40 @@ def _footer(actions: list[Action], more: list[Action] | None = None) -> list[dic
             "layout": "vertical",
             "spacing": "8px",
             "paddingTop": "20px",
-            "paddingStart": "20px",
-            "paddingEnd": "20px",
+            "paddingStart": "24px",
+            "paddingEnd": "24px",
             "contents": [
                 {
                     "type": "box",
                     "layout": "horizontal",
                     "spacing": "8px",
-                    "contents": [_pill(action) for action in row],
+                    "contents": [
+                        _pill(action, "14px" if len(row) > 2 else "17px") for action in row
+                    ],
                 }
                 for row in rows
             ],
         }
     ]
+
+
+def _wrong_link(kind: str, item_id: int) -> dict[str, Any]:
+    """r143: a quiet 「…」 under the card, for when Nota got it wrong. It
+    sends a postback; LINE shows 「…」 as the user's message."""
+
+    action = send_back("不對？", wrong_data(kind, item_id), "不對")
+    return {
+        "type": "box",
+        "layout": "horizontal",
+        "paddingTop": "16px",
+        "paddingStart": "24px",
+        "paddingEnd": "24px",
+        "contents": [
+            _text("不對？", size="12px", color=THEME["link"], flex=0, wrap=False,
+                  action=_action(action)),
+            {"type": "filler"},
+        ],
+    }
 
 
 def _bubble(
@@ -628,17 +637,20 @@ def _bubble(
     hero: dict[str, Any] | None = None,
     size: str = "mega",
     more: list[Action] | None = None,
+    wrong: tuple[str, int] | None = None,
 ) -> dict[str, Any]:
     body: dict[str, Any] = {
         "type": "box",
         "layout": "vertical",
         "paddingAll": "0px",
-        "paddingBottom": "20px",
+        "paddingBottom": "24px",
         "backgroundColor": THEME["card"],
         "contents": list(sections),
     }
     if actions:
         body["contents"].extend(_footer(actions, more))
+    if wrong is not None:
+        body["contents"].append(_wrong_link(*wrong))
     bubble: dict[str, Any] = {
         "type": "bubble",
         "size": size,
@@ -665,6 +677,7 @@ def note_saved(
             _section(_paragraph(text.strip())),
         ],
         [say("刪除這筆", f"刪除這筆 #{note_id}", "danger")],
+        wrong=("note", note_id),
     )
 
 
@@ -693,6 +706,7 @@ def link_saved(
             say("看摘要", f"看摘要 #{note_id}", "primary"),
             say("刪除", f"刪除這筆 #{note_id}", "danger"),
         ],
+        wrong=("note", note_id),
     )
 
 
@@ -733,7 +747,7 @@ def delete_confirm(
             ),
             _section(_inset(_text(label, size="14px", color=THEME["text"], lineSpacing="5px"))),
             _section(_text("刪除後無法從 LINE 復原", size="12px", color=THEME["muted"]),
-                     top="10px"),
+                     top="12px"),
         ],
         [
             say("確定刪除", f"確定刪除 #{note_id}", "danger_primary"),
@@ -742,26 +756,41 @@ def delete_confirm(
     )
 
 
-def _rows(rows: list[tuple[str, str]]) -> dict[str, Any]:
-    """Label/value rows in one inset panel, the labels lined up."""
+def _ruled(parts: list[dict[str, Any]], spacing: str = "12px") -> dict[str, Any]:
+    """r174: parts under hairlines, on the card itself -- no panel."""
 
-    contents = [
-        {
-            "type": "box",
-            "layout": "horizontal",
-            "spacing": "14px",
-            "contents": [
-                _text(label, size="13px", color=THEME["muted"], flex=0),
-                _text(value, size="14px", color=THEME["text"], flex=1),
-            ],
-        }
-        for label, value in rows
-    ]
-    panel = _inset(*contents)
-    panel["spacing"] = "10px"
-    panel["paddingTop"] = "12px"
-    panel["paddingBottom"] = "12px"
-    return _section(panel)
+    contents: list[dict[str, Any]] = []
+    for part in parts:
+        contents += [{"type": "separator", "color": THEME["line"]}, part]
+    return {"type": "box", "layout": "vertical", "spacing": spacing, "contents": contents}
+
+
+# With a value longer than this on a card, its values all go under their
+# labels instead of beside them.
+MAX_BESIDE = 16
+
+
+def _row(label: str, value: str, *, beside: bool) -> dict[str, Any]:
+    """Label left and value right, or the value on the left edge below, so no
+    value ever starts somewhere in the middle."""
+
+    return {
+        "type": "box",
+        "layout": "horizontal" if beside else "vertical",
+        "spacing": "16px" if beside else "4px",
+        "contents": [
+            _text(label, size="14px", color=THEME["muted"], flex=0),
+            _text(value, size="14px", color=THEME["text"],
+                  **({"flex": 1, "align": "end"} if beside else {})),
+        ],
+    }
+
+
+def _rows(rows: list[tuple[str, str]]) -> dict[str, Any]:
+    """Label/value rows, each under a hairline; one way for the whole card."""
+
+    beside = all(len(value) <= MAX_BESIDE for _, value in rows)
+    return _section(_ruled([_row(label, value, beside=beside) for label, value in rows]))
 
 
 @_themed("reminder")
@@ -780,6 +809,8 @@ def reminder_set(
     icon_base: str,
     repeat: str = "",
     calendar: bool = False,
+    in_calendar: bool = False,
+    habit: str = "",
 ) -> dict[str, Any]:
     """「…」 / 「…」: the time large, what and for whom in
     rows, any link in its own box. 改時間 opens LINE's date-time picker;
@@ -788,8 +819,9 @@ def reminder_set(
     r129: 加入行事曆, on a row of its own. r130: the button asks Nota when
     tapped (a postback) -- a card does not change once sent, so it cannot
     know. r137: no 「…」 label: the user read it as something
-    they had done ("…"); the button answers
-    「…」 instead."""
+    they had done ("…"). r139: tapping it
+    is what puts the reminder in the calendar; a card for one already in
+    (改時間 after adding it) offers 從行事曆移除 instead."""
 
     if repeat:
         day_label = f"下次 · {day_label}"
@@ -797,25 +829,25 @@ def reminder_set(
     period, _, clock = time_label.rpartition(" ")
     clock_line: list[dict[str, Any]] = []
     if period:
-        clock_line.append(_text(period, size="15px", weight="bold", color=THEME["text"],
+        clock_line.append(_text(period, size="17px", weight="bold", color=THEME["text"],
                                 flex=0, wrap=False))
-    clock_line.append(_text(clock or time_label, size="38px", weight="bold",
-                            color=THEME["text"], flex=1))
+    clock_line.append(_text(clock or time_label, size="56px", weight="bold",
+                            color=THEME["text"], flex=0, wrap=False))
     when_parts: list[dict[str, Any]] = [
-        _text(day_label, size="13px", color=THEME["muted"]),
-        {"type": "box", "layout": "baseline", "spacing": "6px", "contents": clock_line},
+        _text(day_label, size="14px", color=THEME["muted"]),
+        {"type": "box", "layout": "baseline", "spacing": "8px", "contents": clock_line},
     ]
     if countdown:
         chip = _chip(countdown)
-        chip["margin"] = "10px"
+        chip["margin"] = "12px"
         when_parts.append(chip)
     when = {
         "type": "box",
         "layout": "vertical",
-        "spacing": "2px",
-        "paddingTop": "20px",
-        "paddingStart": "20px",
-        "paddingEnd": "20px",
+        "spacing": "4px",
+        "paddingTop": "16px",
+        "paddingStart": "24px",
+        "paddingEnd": "24px",
         "contents": when_parts,
     }
     rows = [("重複", repeat)] if repeat else []
@@ -824,7 +856,10 @@ def reminder_set(
         rows.append(("對象", target))
     sections = [_header(tile_icon(icon_base, "bell"), title, f"#{reminder_id}"), when, _rows(rows)]
     if links:
-        sections.append(_section(*[_link_box(url, icon_base) for url in links[:3]], top="10px"))
+        sections.append(_section(*[_link_box(url, icon_base) for url in links[:3]], top="12px"))
+    if habit:  # r144: the time came from the user's own habit
+        sections.append(_section(_text(habit, size="12px", color=THEME["muted"],
+                                       lineSpacing="4px"), top="12px"))
     return _bubble(
         sections,
         [
@@ -836,56 +871,99 @@ def reminder_set(
             ),
             say("停止重複" if repeat else "取消提醒", f"取消提醒 #{reminder_id}", "danger"),
         ],
-        more=[send_back("加入行事曆", calendar_data(reminder_id), "加入行事曆")]
-        if calendar
-        else None,
+        more=[calendar_button(reminder_id, added=in_calendar)] if calendar else None,
+        wrong=("reminder", reminder_id),
+    )
+
+
+@_themed("reminder")
+def time_choice(*, what: str, choices: list[str], icon_base: str) -> dict[str, Any]:
+    """r149: 「…」 -- the model and Nota's own reader took two
+    different times from the same words. Each button sends its time as the
+    user's answer to the question; one to a row, so a long day fits."""
+
+    first, *rest = [say(choice, choice) for choice in choices]
+    return _bubble(
+        [
+            _header(tile_icon(icon_base, "bell"), "要哪一個時間？", what),
+            _section(
+                _text("這句話的時間有兩種讀法，請選一個。", size="14px",
+                      color=THEME["muted"], lineSpacing="4px"),
+                top="12px",
+            ),
+        ],
+        [first],
+        more=rest,
     )
 
 
 @_themed("reminder")
 def in_calendar(*, when: str, what: str, reminder_id: int, icon_base: str) -> dict[str, Any]:
-    """r130: 加入行事曆 tapped by someone already subscribed -- the reminder is
-    in their calendar already; nothing to add, no second subscription."""
+    """r139: 加入行事曆 done for someone already subscribed -- it shows up at
+    the calendar's next refresh; 從行事曆移除 takes it out again."""
 
-    note = "你已經訂閱 Nota 行事曆，提醒會自動出現。iPhone 大約 15 分鐘到 1 小時更新一次。"
+    note = "手機行事曆下次更新就會出現，大約 15 分鐘到 1 小時。Nota 在 LINE 的提醒照常準時。"
     return _bubble(
         [
-            _header(tile_icon(icon_base, "bell"), "已在你的行事曆", f"#{reminder_id}"),
+            _header(tile_icon(icon_base, "bell"), "已加入行事曆", f"#{reminder_id}"),
             _rows([("時間", when), ("內容", what)]),
             _section(_text(note, size="12px", color=THEME["muted"], lineSpacing="4px"), top="12px"),
         ],
-        [],
+        [calendar_button(reminder_id, added=True)],
     )
 
 
 @_themed("reminder")
-def calendar_feed(*, feed_url: str, icon_base: str, subscribed: bool = False) -> dict[str, Any]:
+def out_of_calendar(*, when: str, what: str, reminder_id: int, icon_base: str) -> dict[str, Any]:
+    """r139: 從行事曆移除 -- the reminder itself stays; only the calendar
+    loses it, at its next refresh."""
+
+    note = "手機行事曆下次更新就會拿掉。提醒沒有取消，時間到 Nota 一樣會在 LINE 提醒你。"
+    return _bubble(
+        [
+            _header(tile_icon(icon_base, "bell"), "已從行事曆移除", f"#{reminder_id}"),
+            _rows([("時間", when), ("內容", what)]),
+            _section(_text(note, size="12px", color=THEME["muted"], lineSpacing="4px"), top="12px"),
+        ],
+        [calendar_button(reminder_id, added=False)],
+    )
+
+
+@_themed("reminder")
+def calendar_feed(
+    *, feed_url: str, icon_base: str, subscribed: bool = False, waiting: str = ""
+) -> dict[str, Any]:
     """「…」 (r128): the person's own calendar subscription. 訂閱 opens
     it on the phone -- an iPhone shows 「…」; 複製網址 is for
     other calendars. r129: once a calendar fetches it, the card says it is
-    done, so it is not subscribed twice."""
+    done, so it is not subscribed twice. r139: the calendar holds only the
+    reminders added with 加入行事曆; `waiting` names one just added before
+    subscribing, which appears once the subscription is in."""
 
     steps = (
         "1. 點下面的「訂閱」\n"
         "2. iPhone 會打開行事曆，按「尋找」\n"
         "3. 再按右上角的「加入」\n"
-        "之後你在這裡設定的提醒和待辦，都會自動出現在行事曆。"
+        "之後在提醒卡按「加入行事曆」，那則提醒就會出現在行事曆。"
     )
+    if waiting:
+        steps += f"\n「{waiting}」已經記下來了，訂閱好就會出現。"
     if subscribed:
         steps = (
-            "你的行事曆已經訂閱好了，設定的提醒和待辦會自動出現，不用再按一次"
-            "（再按會多出一份一樣的）。\n換手機或要加到別的行事曆時才需要再訂閱。"
+            "你的行事曆已經訂閱好了，不用再按一次（再按會多出一份一樣的）。\n"
+            "想放進行事曆的提醒，在提醒卡按「加入行事曆」就好。"
+            "換手機或要加到別的行事曆時才需要再訂閱。"
         )
     note = (
         "行事曆大約 15 分鐘到 1 小時更新一次，Nota 在 LINE 的提醒照常準時。"
-        "這個網址只屬於你，別人拿到就看得到你的提醒，請不要分享。"
+        "這個網址只屬於你，別人拿到就看得到你加入的提醒，請不要分享。"
     )
     return _bubble(
         [
             _header(
                 tile_icon(icon_base, "bell"),
                 "已訂閱行事曆" if subscribed else "訂閱行事曆",
-                "只有你自己的提醒，群組的不會加入",
+                "只放你按「加入行事曆」的提醒",
             ),
             _section(_inset(_text(steps, size="14px", color=THEME["text"], lineSpacing="6px"))),
             _section(_text(note, size="12px", color=THEME["muted"], lineSpacing="4px"), top="12px"),
@@ -918,7 +996,7 @@ def found_answer(*, text: str, saved_on: str, note_id: int, icon_base: str) -> d
     hint = {
         "type": "box",
         "layout": "horizontal",
-        "spacing": "6px",
+        "spacing": "8px",
         "alignItems": "center",
         "contents": [
             *hint_icon,
@@ -932,11 +1010,11 @@ def found_answer(*, text: str, saved_on: str, note_id: int, icon_base: str) -> d
     label = " ".join(text.replace(code, " ").split()).strip(" ：:，,") if code else ""
     inside: list[dict[str, Any]] = []
     if label and len(label) <= 30:
-        inside.append(_text(label, size="13px", color=THEME["muted"], maxLines=2))
+        inside.append(_text(label, size="14px", color=THEME["muted"], maxLines=2))
     inside += [
         _text(
             shown,
-            size="32px" if code else "15px",
+            size="28px" if code else "17px",
             weight="bold" if code else "regular",
             color=THEME["text"],
             lineSpacing="6px",
@@ -945,8 +1023,8 @@ def found_answer(*, text: str, saved_on: str, note_id: int, icon_base: str) -> d
     ]
     block = _inset(*inside)
     block["paddingAll"] = "16px"
-    block["spacing"] = "6px"
-    hint["margin"] = "6px"
+    block["spacing"] = "8px"
+    hint["margin"] = "8px"
     block["action"] = _action(copy("複製", shown))
     parts = [block]
     if label and len(label) > 30:
@@ -954,6 +1032,7 @@ def found_answer(*, text: str, saved_on: str, note_id: int, icon_base: str) -> d
     return _bubble(
         [_header(tile_icon(icon_base, "search"), "找到了", meta), _section(*parts)],
         [],
+        wrong=("note", note_id),
     )
 
 
@@ -1024,10 +1103,10 @@ def photo_saved(
                     "cornerRadius": "14px",
                     "paddingTop": "4px",
                     "paddingBottom": "4px",
-                    "paddingStart": "10px",
-                    "paddingEnd": "10px",
+                    "paddingStart": "12px",
+                    "paddingEnd": "12px",
                     "contents": [
-                        _text("點一下看大圖", size="12px", color=THEME["text"], wrap=False)
+                        _text("點一下看大圖", size="12px", color=THEME["on_action"], wrap=False)
                     ],
                 },
             ],
@@ -1042,6 +1121,7 @@ def photo_saved(
             say("刪除", f"刪除這筆 #{note_id}", "danger"),
         ],
         hero=hero,
+        wrong=("note", note_id),
     )
 
 
@@ -1062,6 +1142,7 @@ def file_saved(
             say("傳原檔", f"傳原檔 #{note_id}", "primary"),
             say("刪除", f"刪除這筆 #{note_id}", "danger"),
         ],
+        wrong=("note", note_id),
     )
 
 
@@ -1074,13 +1155,14 @@ def _file_block(file_name: str, extension: str, size_label: str) -> dict[str, An
         "flex": 0,
         "width": "40px",
         "height": "48px",
-        "cornerRadius": "6px",
-        "borderWidth": "2px",
-        "borderColor": THEME["text"],
+        "cornerRadius": "8px",
+        "borderWidth": "1px",
+        "borderColor": THEME["muted"],
+        "backgroundColor": THEME["card"],
         "justifyContent": "flex-end",
-        "paddingBottom": "6px",
+        "paddingBottom": "8px",
         "contents": [
-            _text(extension[:4] or "檔案", size="10px", weight="bold", color=THEME["text"],
+            _text(extension[:4] or "檔案", size="12px", weight="bold", color=THEME["text"],
                   align="center", wrap=False)
         ],
     }
@@ -1093,11 +1175,11 @@ def _file_block(file_name: str, extension: str, size_label: str) -> dict[str, An
         "spacing": "12px",
         "alignItems": "center",
         "backgroundColor": THEME["inset"],
-        "cornerRadius": "12px",
+        "cornerRadius": "8px",
         "paddingAll": "12px",
         "contents": [
             badge,
-            {"type": "box", "layout": "vertical", "flex": 1, "spacing": "3px", "contents": info},
+            {"type": "box", "layout": "vertical", "flex": 1, "spacing": "4px", "contents": info},
         ],
     }
 
@@ -1126,7 +1208,7 @@ def _photo_row(numbered: list[tuple[int, dict[str, Any]]]) -> dict[str, Any]:
     for index, photo in numbered:
         ratio = min(max(_ratio_of(photo), 0.5), 2.0)
         tiles.append(_photo_tile(index, photo, _ratio_text(ratio), flex=round(ratio * 100)))
-    return {"type": "box", "layout": "horizontal", "spacing": "10px", "contents": tiles}
+    return {"type": "box", "layout": "horizontal", "spacing": "12px", "contents": tiles}
 
 
 def _shared_ratio(photos: list[dict[str, Any]]) -> str:
@@ -1149,16 +1231,16 @@ def _photo_tile(
         "type": "box",
         "layout": "vertical",
         "flex": flex,
-        "spacing": "6px",
+        "spacing": "8px",
         "action": _action(say("傳原圖", f"傳原檔 #{photo['note_id']}")),
         "contents": [
             {
                 "type": "box",
                 "layout": "vertical",
-                "cornerRadius": "12px",
+                "cornerRadius": "8px",
                 "contents": [_image(photo["url"], ratio=ratio), _badge(str(index))],
             },
-            _text(photo["caption"], size="13px", color=THEME["text"], maxLines=1),
+            _text(photo["caption"], size="14px", color=THEME["text"], maxLines=1),
             _text(photo["date"] or " ", size="12px", color=THEME["muted"]),
         ],
     }
@@ -1196,11 +1278,10 @@ def photo_choices(
                 "type": "box",
                 "layout": "vertical",
                 "paddingTop": "16px",
+                "paddingStart": "24px",
+                "paddingEnd": "24px",
                 "contents": [
-                    _text(
-                        "都不是？直接換個說法描述", size="12px", color=THEME["muted"],
-                        align="center",
-                    )
+                    _text("都不是？直接換個說法描述", size="12px", color=THEME["muted"])
                 ],
             },
         ],
@@ -1218,10 +1299,10 @@ def _photo_carousel(
     if icon_base:
         lead_parts.append(_tile(tile_icon(icon_base, "photos"), THEME["tile"]))
     lead_parts += [
-        _text(title or f"找到 {count} 張照片", size="20px", weight="bold", color=THEME["text"]),
-        _text("往左滑看全部，點照片就傳原圖給你", size="13px", color=THEME["muted"],
+        _text(title or f"找到 {count} 張照片", size="21px", weight="bold", color=THEME["text"]),
+        _text("往左滑看全部，點照片就傳原圖給你", size="14px", color=THEME["muted"],
               lineSpacing="4px"),
-        _text("往左滑 →", size="13px", weight="bold", color=THEME["text"]),
+        _text("往左滑 →", size="14px", weight="bold", color=THEME["text"]),
     ]
     lead = {
         "type": "bubble",
@@ -1229,8 +1310,8 @@ def _photo_carousel(
         "body": {
             "type": "box",
             "layout": "vertical",
-            "spacing": "14px",
-            "paddingAll": "20px",
+            "spacing": "16px",
+            "paddingAll": "24px",
             "justifyContent": "center",
             "backgroundColor": THEME["card"],
             "contents": lead_parts,
@@ -1252,10 +1333,10 @@ def _photo_carousel(
         caption = {
             "type": "box",
             "layout": "vertical",
-            "spacing": "2px",
+            "spacing": "4px",
             "paddingTop": "16px",
-            "paddingStart": "20px",
-            "paddingEnd": "20px",
+            "paddingStart": "24px",
+            "paddingEnd": "24px",
             "contents": [
                 _text(
                     photo["caption"], size="14px", weight="bold", color=THEME["text"],
@@ -1274,13 +1355,13 @@ def _photo_carousel(
             "body": {
                 "type": "box",
                 "layout": "vertical",
-                "paddingAll": "20px",
+                "paddingAll": "24px",
                 "justifyContent": "center",
                 "backgroundColor": THEME["card"],
                 "contents": [
-                    _text(f"還有 {count - len(shown)} 張", size="18px", weight="bold",
+                    _text(f"還有 {count - len(shown)} 張", size="17px", weight="bold",
                           color=THEME["text"]),
-                    _text("換個說法可以縮小範圍", size="13px", color=THEME["muted"]),
+                    _text("換個說法可以縮小範圍", size="14px", color=THEME["muted"]),
                 ],
             },
             "styles": {"body": {"backgroundColor": THEME["card"]}},
@@ -1298,11 +1379,13 @@ def reminder_due(
     icon_base: str,
     repeat: str = "",
     reminder_id: int | None = None,
+    late: str = "",
 ) -> dict[str, Any]:
     """「…」: centred, the reminder in large type, any link in its own
     box; 10 分鐘後 / 1 小時後 make a new reminder with the same words,
     知道了 only acknowledges. r115: a repeating one says when it comes again
-    and offers 停止重複 (「…」)."""
+    and offers 停止重複 (「…」). r162: one sent late says when it
+    was due (`late`, 「…」)."""
 
     links = _URL_RE.findall(text)
     wording = _URL_RE.sub(" ", text)
@@ -1311,23 +1394,23 @@ def reminder_due(
     if icon_base:
         top.append(_tile(tile_icon(icon_base, "alarm"), THEME["tile"], size=56))
     top += [
-        _text(f"時間到了 · {time_label}" if time_label else "時間到了", size="13px",
-              color=THEME["muted"], align="center"),
-        _text(wording or "時間到了", size="22px", weight="bold", color=THEME["text"],
-              align="center", lineSpacing="6px"),
+        _text(f"時間到了 · {time_label}" if time_label else "時間到了", size="14px",
+              color=THEME["muted"]),
+        _text(wording or "時間到了", size="28px" if len(wording) <= 24 else "21px",
+              weight="bold", color=THEME["text"], lineSpacing="8px"),
     ]
+    if late:
+        top.append(_text(late, size="12px", color=THEME["muted"]))
     if repeat:
-        top.append(_text(f"{repeat}會再提醒", size="12px", color=THEME["muted"],
-                         align="center"))
+        top.append(_text(f"{repeat}會再提醒", size="12px", color=THEME["muted"]))
     sections: list[dict[str, Any]] = [
         {
             "type": "box",
             "layout": "vertical",
-            "alignItems": "center",
             "spacing": "12px",
             "paddingTop": "24px",
-            "paddingStart": "20px",
-            "paddingEnd": "20px",
+            "paddingStart": "24px",
+            "paddingEnd": "24px",
             "contents": top,
         }
     ]
@@ -1354,10 +1437,11 @@ def not_found(*, title: str, tips: list[str], icon_base: str) -> dict[str, Any]:
         [
             _header(tile_icon(icon_base, "searchx-light"), title, "換個說法可能就找得到",
                     outline=True),
-            _section(_inset(_text(advice, size="13px", color=THEME["text"],
+            _section(_inset(_text(advice, size="14px", color=THEME["text"],
                                   lineSpacing="6px"))),
         ],
         [say("看最近存了什麼", "最近存了什麼")],
+        wrong=("search", 0),
     )
 
 
@@ -1377,12 +1461,13 @@ def link_found(
     title: str = "找到的連結", more_urls: list[str] | None = None,
 ) -> dict[str, Any]:
     """A link found or asked for: its box (named by its subject, r110) opens
-    it, as does 開啟連結; 看摘要 brings the page summary. r123: a link from
-    past conversation has no note (no 看摘要) and may come with two more."""
+    it, so the button copies it (r180, the user: 「…」);
+    看摘要 brings the page summary. r123: a link from past conversation has no
+    note (no 看摘要) and may come with two more."""
 
     actions = [say("看摘要", f"看摘要 #{note_id}")] if note_id is not None else []
     if _openable(url):
-        actions.insert(0, open_link("開啟連結", url, "primary"))
+        actions.insert(0, copy("複製連結", url, "primary"))
     boxes = [_link_box(url, icon_base, subject, source)]
     boxes += [_link_box(other, icon_base) for other in (more_urls or [])[:2]]
     return _bubble(
@@ -1391,6 +1476,7 @@ def link_found(
             _section(*boxes),
         ],
         actions,
+        wrong=("note", note_id) if note_id is not None else ("search", 0),
     )
 
 
@@ -1412,6 +1498,7 @@ def file_found(
             _section(*parts),
         ],
         actions,
+        wrong=("note", note_id),
     )
 
 
@@ -1428,6 +1515,7 @@ def note_found(
             _section(_paragraph(body)),
         ],
         [copy("複製全文", body)],
+        wrong=("note", note_id) if note_id is not None else ("search", 0),
     )
 
 
@@ -1459,7 +1547,7 @@ def _choice_row(index: int, item: dict[str, Any], icon_base: str) -> dict[str, A
         lines.append(_text(str(item["meta"]), size="12px", color=THEME["muted"], maxLines=1))
     contents: list[dict[str, Any]] = [
         number,
-        {"type": "box", "layout": "vertical", "flex": 1, "spacing": "2px", "contents": lines},
+        {"type": "box", "layout": "vertical", "flex": 1, "spacing": "4px", "contents": lines},
     ]
     if icon_base:
         contents.append({"type": "image", "url": icon_url(icon_base, "chevron-muted"),
@@ -1489,17 +1577,20 @@ def _result_choices(
         [
             _header(tile_icon(icon_base, _CHOICE_ICONS.get(kind, "search")),
                     title or f"找到 {len(items)} 筆可能符合", hint),
-            {"type": "box", "layout": "vertical", "paddingTop": "8px", "paddingStart": "20px",
-             "paddingEnd": "20px", "contents": rows},
+            {"type": "box", "layout": "vertical", "paddingTop": "8px", "paddingStart": "24px",
+             "paddingEnd": "24px", "contents": rows},
             {
                 "type": "box",
                 "layout": "vertical",
                 "paddingTop": "12px",
+                "paddingStart": "24px",
+                "paddingEnd": "24px",
                 "contents": [_text("都不是？直接換個說法描述", size="12px",
-                                   color=THEME["muted"], align="center")],
+                                   color=THEME["muted"])],
             },
         ],
         [],
+        wrong=("search", 0),
     )
 
 
@@ -1529,42 +1620,40 @@ def reminder_list(
     for index, item in enumerate(items[:MAX_CHOICES]):
         if index:
             rows.append({"type": "separator", "color": THEME["line"]})
-        lines = [_text(str(item.get("content") or "這件事"), size="14px", weight="bold",
-                       color=THEME["text"], maxLines=2)]
+        lines = [
+            _text(str(item.get("when") or ""), size="12px", color=THEME["muted"]),
+            _text(str(item.get("content") or "這件事"), size="14px", weight="bold",
+                  color=THEME["text"], maxLines=2),
+        ]
         detail = " · ".join(
             part for part in (str(item.get("repeat") or ""), f"#{item['id']}") if part
         )
         lines.append(_text(detail, size="12px", color=THEME["muted"], maxLines=1))
         row: dict[str, Any] = {
             "type": "box",
-            "layout": "horizontal",
-            "spacing": "12px",
+            "layout": "vertical",
+            "spacing": "4px",
             "paddingTop": "12px",
             "paddingBottom": "12px",
-            "contents": [
-                _text(str(item.get("when") or ""), size="13px", weight="bold",
-                      color=THEME["text"], flex=0, wrap=False),
-                {"type": "box", "layout": "vertical", "flex": 1, "spacing": "2px",
-                 "contents": lines},
-            ],
+            "contents": lines,
         }
         if tap_to_cancel and item.get("id") not in (None, ""):
             # r123: 「…」 -- tapping a row cancels that one.
             row["action"] = _action(say("取消這個", f"取消提醒 #{item['id']}"))
         rows.append(row)
     if not items:
-        rows.append(_section(_text(empty, size="14px", color=THEME["muted"]), top="6px"))
+        rows.append(_section(_text(empty, size="14px", color=THEME["muted"]), top="8px"))
     more = len(items) - len(items[:MAX_CHOICES])
     meta = "點一個就取消它" if tap_to_cancel else f"共 {len(items)} 個"
     sections = [
         _header(tile_icon(icon_base, "bell"), title, meta),
-        {"type": "box", "layout": "vertical", "paddingTop": "8px", "paddingStart": "20px",
-         "paddingEnd": "20px", "contents": rows},
+        {"type": "box", "layout": "vertical", "paddingTop": "8px", "paddingStart": "24px",
+         "paddingEnd": "24px", "contents": rows},
     ]
     if more > 0:
         sections.append(_section(_text(f"還有 {more} 個沒列出", size="12px",
                                        color=THEME["muted"]), top="4px"))
-    return _bubble(sections, [])
+    return _bubble(sections, [], wrong=("list", 0))
 
 
 # r122: what an action did, as a card too.
@@ -1617,7 +1706,169 @@ def reminder_cancelled(
     return _bubble(
         [_header(tile_icon(icon_base, "bell"), title, f"#{reminder_id}"), _rows(rows)],
         [],
+        wrong=("reminder", reminder_id),
     )
+
+
+@_themed("note")
+def habits_list(
+    *, times: list[tuple[str, str]], words: list[tuple[str, str]], icon_base: str,
+    facts: list[str] | None = None,
+) -> dict[str, Any]:
+    """r144: 「…」 -- what each part of day means to them, and their own
+    words; how to forget one. r159: and what they said that stays true."""
+
+    facts = list(facts or [])[:12]
+    count = len(times) + len(words) + len(facts)
+    sections: list[dict[str, Any]] = [
+        _header(tile_icon(icon_base, "note"), "記得你的事" if facts else "你的習慣",
+                f"{count} 項" if count else "還沒有"),
+    ]
+    if times:
+        sections.append(_rows([(f"{period}提醒", value) for period, value in times]))
+    if words:
+        sections.append(_rows([(f"「{word}」", meaning) for word, meaning in words]))
+    if facts:
+        sections.append(_section(
+            _text("你說過的事", size="12px", color=THEME["muted"]),
+            *[_text(f"・{fact}", size="14px", color=THEME["text"]) for fact in facts],
+            top="12px",
+        ))
+    if facts:
+        hint = "說「忘記我對花生過敏」這樣，就會刪掉那一項。"
+    elif times or words:
+        hint = "說「忘記早上的習慣」或「忘記某個用語」就會刪掉。"
+    else:
+        hint = "說「我說早上就是7點」或「我說老地方就是公司樓下的星巴克」，我就會記住。"
+    sections.append(_section(_text(hint, size="12px", color=THEME["muted"], lineSpacing="4px"),
+                             top="12px"))
+    return _bubble(sections, [])
+
+
+@_themed("delete")
+def delete_all_confirm(*, days: int, confirm: str, cancel: str, icon_base: str) -> dict[str, Any]:
+    """r167: 「…」 -- what goes, the wait, one button."""
+
+    return _bubble(
+        [
+            _header(tile_icon(icon_base, "trash-alert"), "要刪除所有資料嗎？",
+                    f"確定後等 {days} 天才刪，這段時間可以取消", tile=THEME["alert_tile"]),
+            _rows([
+                ("會刪掉", "記事與照片、檔案原檔、提醒、帳、記得的事、對話紀錄"),
+                ("找不回來", "刪除後無法復原"),
+            ]),
+            _section(_text("想先留一份，可以說「匯出我的資料」。", size="12px",
+                           color=THEME["muted"]), top="12px"),
+        ],
+        [say("確定刪除", confirm, "danger_primary"), say("不要刪", cancel)],
+    )
+
+
+@_themed("delete")
+def delete_all_scheduled(
+    *, when: str, cancel: str, backup_days: int, icon_base: str
+) -> dict[str, Any]:
+    """r167: 「…」 -- the day, and how to stop it."""
+
+    return _bubble(
+        [
+            _header(tile_icon(icon_base, "trash-alert"), "已排定刪除所有資料", when,
+                    tile=THEME["alert_tile"]),
+            _section(_text(f"在那之前說「{cancel}」就不會刪。刪除後，每天的資料庫備份會在 "
+                           f"{backup_days} 天內輪替掉。", size="14px", color=THEME["text"],
+                           lineSpacing="4px"), top="12px"),
+        ],
+        [say("取消刪除", cancel, "primary")],
+    )
+
+
+@_themed("note")
+def data_export(*, counts: dict[str, Any], url: str, hours: int, icon_base: str) -> dict[str, Any]:
+    """r166: 「…」 -- what is in the ZIP, and the link."""
+
+    rows = [
+        ("記事", f"{counts.get('notes', 0)} 筆"),
+        ("提醒", f"{counts.get('reminders', 0)} 筆"),
+        ("帳", f"{counts.get('ledger', 0)} 筆"),
+        ("記得的事", f"{counts.get('memories', 0)} 項"),
+        ("照片與檔案原檔", f"{counts.get('files', 0)} 個（約 {counts.get('files_mb', 0)} MB）"),
+    ]
+    sections: list[dict[str, Any]] = [
+        _header(tile_icon(icon_base, "file"), "你的資料", f"ZIP · 連結 {hours} 小時內有效"),
+        _rows(rows),
+    ]
+    if counts.get("left_out"):
+        sections.append(_section(_text(
+            f"有 {counts['left_out']} 個原檔太大或讀不到，沒有放進來（清單在 README.txt）。",
+            size="12px", color=THEME["muted"]), top="12px"))
+    sections.append(_section(_text("裡面是 CSV（Excel 可以直接開）與原檔；只有你拿得到這個連結。",
+                                   size="12px", color=THEME["muted"]), top="12px"))
+    return _bubble(sections, [open_link("下載", url, "primary")])
+
+
+@_themed("note")
+def fresh_start(*, icon_base: str) -> dict[str, Any]:
+    """r164: 「…」 -- what stops being used, and what is kept."""
+
+    return _bubble(
+        [
+            _header(tile_icon(icon_base, "note"), "重新開始", "前面的對話不再參考"),
+            _rows([
+                ("不再參考", "前面聊的內容、較早對話的摘要、問到一半的事"),
+                ("都還在", "記事、提醒、帳、記得你的事"),
+            ]),
+            _section(_text("要刪掉記得的事，請說「忘記…」。", size="12px",
+                           color=THEME["muted"]), top="12px"),
+        ],
+        [],
+    )
+
+
+@_themed("note")
+def usage_card(*, who: str, usage: dict[str, Any], amount: str, icon_base: str) -> dict[str, Any]:
+    """r161: 「…」 -- the model's readings for this chat and for everyone."""
+
+    month = usage.get("month")
+    rows = [
+        (f"{who}今天", f"{usage['chat_today']} 次"),
+        (f"{who}{month} 月", f"{usage['chat_month']} 次 · {amount}"),
+        ("Nota 全部今天", f"{usage['all_today']} / {usage['daily_cap']} 次"),
+        (f"Nota 全部{month} 月", f"{usage['all_month']} 次"),
+    ]
+    if usage.get("paid"):
+        spent, cap_cents = round(usage["spent_usd"] * 100), round(usage["monthly_usd"] * 100)
+        rows.append((f"{month} 月估計花費", f"{spent} / {cap_cents} 美分"))
+    cap = max(int(usage.get("daily_cap") or 0), 1)
+    share = min(int(usage.get("all_today") or 0) / cap, 1.0)
+    note = ("Groq 免費額度，不會產生費用。" if not usage.get("paid") else "依預估價格計算。")
+    sections: list[dict[str, Any]] = [
+        _header(tile_icon(icon_base, "summary"), "用量", "模型讀訊息的次數"),
+        _rows(rows),
+        _section(
+            _text(f"今天已用每日上限的 {round(share * 100)}%", size="12px",
+                  color=THEME["muted"]),
+            {
+                "type": "box",
+                "layout": "vertical",
+                "height": "6px",
+                "cornerRadius": "3px",
+                "backgroundColor": THEME["track"],
+                "contents": [{
+                    "type": "box",
+                    "layout": "vertical",
+                    "height": "6px",
+                    "width": f"{max(round(share * 100), 1)}%",
+                    "cornerRadius": "3px",
+                    "backgroundColor": THEME["text"],
+                    "contents": [],
+                }],
+            },
+            top="12px",
+        ),
+        _section(_text(f"{note}整理摘要、照片與檔案的分析另外計算。", size="12px",
+                       color=THEME["muted"], lineSpacing="4px"), top="12px"),
+    ]
+    return _bubble(sections, [])
 
 
 def card_fits(bubble: dict[str, Any]) -> bool:

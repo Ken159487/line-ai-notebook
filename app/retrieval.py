@@ -193,10 +193,15 @@ def final_score(signals: RankingSignals) -> float:
     )
 
 
+# r145: a year, also beside Chinese (「…」「…」): \b is no
+# boundary between 年 and 5, both being word characters.
+_YEAR = r"(?<!\d)(?:19|20)\d{2}(?!\d)"
+
+
 def is_historical_query(query: str) -> bool:
     normalized = query.casefold()
     return bool(
-        re.search(r"\b(19|20)\d{2}\b", normalized)
+        re.search(_YEAR, normalized)
         or any(
             marker in normalized
             for marker in ("去年", "之前", "當時", "歷史", "以前", "last year")
@@ -227,7 +232,7 @@ def ranking_signals_for_note(
 
     importance = 0.10 * clamp(_as_float(note.get("importance_score")))
     temporal = 0.0
-    query_years = {int(value) for value in re.findall(r"\b(?:19|20)\d{2}\b", query)}
+    query_years = {int(value) for value in re.findall(_YEAR, query)}
     if query_years and created_at is not None and created_at.year in query_years:
         temporal = 0.15
     elif historical_query and valid_from is not None and valid_from <= now:

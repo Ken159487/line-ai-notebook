@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -9,9 +11,34 @@ import httpx
 
 from app.models import StoredTelegramMessage
 
+# r167: Telegram lets a bot delete a message only while it is under 48 hours
+# old (deleteMessage), even as the store channel's administrator; it may
+# edit its own posts at any age. An older original is overwritten instead.
+ERASED_TEXT = "（已刪除）"
+# Telegram's flood control answers 429 with the seconds to wait.
+PATIENT_TRIES = 3
+PATIENT_MAX_WAIT_SECONDS = 60
+
 
 class TelegramApiError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, retry_after: float | None = None) -> None:
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    if response.status_code != 429:
+        return None
+    try:
+        value = (response.json().get("parameters") or {}).get("retry_after")
+    except (ValueError, AttributeError):
+        return None
+    return float(value) if isinstance(value, (int, float)) else None
+
+
+def _already_gone(error: TelegramApiError) -> bool:
+    said = str(error).lower()
+    return "message is not modified" in said or "message to edit not found" in said
 
 
 class TelegramClient:
@@ -56,7 +83,8 @@ class TelegramClient:
         )
         if response.is_error:
             raise TelegramApiError(
-                f"Telegram {method} failed: {response.status_code} {response.text}"
+                f"Telegram {method} failed: {response.status_code} {response.text}",
+                retry_after=_retry_after(response),
             )
         payload = response.json()
         if not payload.get("ok"):
@@ -101,21 +129,67 @@ class TelegramClient:
             file_id=document.get("file_id"),
         )
 
-    async def delete_message(self, message_id: int | None) -> None:
+    async def delete_message(self, message_id: int | None) -> str:
+        """Remove a stored original from the store channel: 'deleted', or
+        'overwritten' when it is too old to delete (r167: its text, or its
+        file and caption, replaced by ERASED_TEXT -- Telegram may still keep
+        the bytes, but nothing in the channel shows them). 'none' without an
+        id. Every other failure raises."""
+
         if not message_id:
-            return
+            return "none"
+        where = {"chat_id": self.storage_chat_id, "message_id": str(message_id)}
         try:
-            await self._post(
-                "deleteMessage",
-                data={"chat_id": self.storage_chat_id, "message_id": str(message_id)},
-            )
+            await self._patiently("deleteMessage", data=where)
+            return "deleted"
         except TelegramApiError as error:
             # A retried delete can legitimately arrive after Telegram has already
             # removed the message. Treat only that documented response as success;
             # authentication, permissions and all other API errors must still fail.
-            if "message to delete not found" in str(error).lower():
+            said = str(error).lower()
+            if "message to delete not found" in said:
+                return "deleted"
+            if "can't be deleted" not in said:
+                raise
+        await self._overwrite(where)
+        return "overwritten"
+
+    async def _overwrite(self, where: dict[str, str]) -> None:
+        # A text first; a file answers that it has no text, and gets a
+        # placeholder document instead. Overwritten before (a retry): done.
+        try:
+            await self._patiently("editMessageText", data={**where, "text": ERASED_TEXT})
+            return
+        except TelegramApiError as error:
+            if _already_gone(error):
                 return
-            raise
+        media = {"type": "document", "media": "attach://placeholder", "caption": ERASED_TEXT}
+        try:
+            await self._patiently(
+                "editMessageMedia",
+                data={**where, "media": json.dumps(media, ensure_ascii=False)},
+                files={"placeholder": ("deleted.txt", ERASED_TEXT.encode(), "text/plain")},
+            )
+        except TelegramApiError as error:
+            if not _already_gone(error):
+                raise
+
+    async def _patiently(
+        self, method: str, *, data: dict[str, Any], files: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """_post, waiting out Telegram's flood control (429 retry_after) a
+        few times: removing a chat's originals sends many calls at once."""
+
+        for attempt in range(PATIENT_TRIES):
+            try:
+                return await self._post(method, data=data, files=files)
+            except TelegramApiError as error:
+                wait = error.retry_after
+                if (wait is None or wait > PATIENT_MAX_WAIT_SECONDS
+                        or attempt == PATIENT_TRIES - 1):
+                    raise
+                await asyncio.sleep(wait)
+        raise AssertionError("unreachable")
 
     async def resolve_file(self, file_id: str) -> str:
         """Look up a Telegram file id and validate its size.

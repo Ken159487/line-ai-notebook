@@ -19,7 +19,6 @@ from uuid import uuid4, uuid5
 
 from app.config import Settings
 from app.dialogue import reminder_delivery_text
-from app.governance import queue_data_deletion, queue_data_export
 from app.group_context import normalize_member_name
 from app.ledger_store import PostgresLedger
 from app.postgres import TenantBootstrapRepository, connect, tenant_transaction
@@ -255,37 +254,83 @@ class PostgresDatabase(PostgresLedger):
         # New schemas never create notes from cached bot command messages.
         return {"cached_commands": 0, "deleted_notes": 0}
 
-    def queue_data_export_request(self, user_id: str) -> str:
-        """Queue a direct-user export; group and room scopes fail before SQL."""
+    def requeue_refused_storage_deletions(self) -> int:
+        """r167: the originals Telegram refused to delete (over 48 hours old)
+        failed for good; delete_message overwrites those now, so they are
+        queued again, chat by chat. Once: a later failure says something
+        else."""
 
-        context = self._context_for_scope(user_id)
-        with self._connection() as connection:
-            try:
-                TenantBootstrapRepository.ensure_context(connection, context)
-                request_id = queue_data_export(connection, context)
-                connection.commit()
-                return str(request_id)
-            except Exception:
-                connection.rollback()
-                raise
-
-    def queue_data_deletion_request(self, user_id: str, *, execute_after: datetime) -> str:
-        """Queue a grace-period deletion for a direct-user scope only."""
-
-        context = self._context_for_scope(user_id)
-        with self._connection() as connection:
-            try:
-                TenantBootstrapRepository.ensure_context(connection, context)
-                request_id = queue_data_deletion(
-                    connection,
-                    context,
-                    execute_after=execute_after,
+        requeued = 0
+        for scope in self.list_user_ids():
+            context = self._context_for_scope(str(scope))
+            with self._transaction(context, bootstrap=False) as cursor:
+                cursor.execute(
+                    """
+                    UPDATE storage_deletions
+                    SET status = 'queued', attempt_count = 0, available_at = now(),
+                        lease_until = NULL, last_error = NULL, updated_at = now()
+                    WHERE tenant_id = %s AND status = 'failed'
+                      AND lower(last_error) LIKE %s
+                    """,
+                    (context.tenant_id, "%can't be deleted%"),
                 )
-                connection.commit()
-                return str(request_id)
-            except Exception:
-                connection.rollback()
-                raise
+                requeued += max(cursor.rowcount, 0)
+        return requeued
+
+    def scope_storage_message_ids(self, user_id: str) -> list[int]:
+        """r167: the Telegram store messages of every note of the chat, deleted
+        ones too (their originals may still be waiting to be removed)."""
+
+        context = self._context_for_scope(user_id)
+        with self._transaction(context, bootstrap=False) as cursor:
+            cursor.execute(
+                """
+                SELECT (storage_reference->>'telegram_message_id')::bigint AS message_id
+                FROM notes
+                WHERE tenant_id = %s AND storage_reference ? 'telegram_message_id'
+                """,
+                (context.tenant_id,),
+            )
+            rows = [_row(row) for row in cursor.fetchall()]
+        return [int(row["message_id"]) for row in rows if row and row.get("message_id")]
+
+    def purge_scope(self, user_id: str) -> dict[str, int]:
+        """r167: every row of one chat, table by table, in one transaction
+        (app/data_deletion.py). Each statement names the tenant as well as
+        running under its row security, so no other chat's rows can go. A
+        table a foreign key holds back is tried again after the others; the
+        identity rows (tenant_scopes, tenant_memberships, users) stay."""
+
+        from psycopg import errors
+
+        from app.data_deletion import POSTGRES_PURGE_TABLES
+
+        context = self._context_for_scope(user_id)
+        if context.scope_type is not ScopeType.DIRECT:
+            raise ValueError("Only a chat with one person deletes its data")
+        counts: dict[str, int] = {}
+        with self._transaction(context, bootstrap=False) as cursor:
+            left = list(POSTGRES_PURGE_TABLES)
+            while left:
+                progress = False
+                for table in list(left):
+                    cursor.execute("SAVEPOINT purge_step")
+                    try:
+                        cursor.execute(
+                            f"DELETE FROM {table} WHERE tenant_id = %s",  # noqa: S608 -- fixed names
+                            (context.tenant_id,),
+                        )
+                    except errors.ForeignKeyViolation:
+                        cursor.execute("ROLLBACK TO SAVEPOINT purge_step")
+                        continue
+                    deleted = max(cursor.rowcount, 0)  # before RELEASE resets it
+                    cursor.execute("RELEASE SAVEPOINT purge_step")
+                    counts[table] = deleted
+                    left.remove(table)
+                    progress = True
+                if not progress:
+                    raise RuntimeError(f"These tables could not be emptied: {left}")
+        return counts
 
     def enqueue_event(self, event_id: str, payload: dict[str, Any]) -> bool:
         event = payload.get("event")
@@ -731,10 +776,23 @@ class PostgresDatabase(PostgresLedger):
         return self._ready_notes(user_id, limit)
 
     def list_active_notes(self, user_id: str) -> list[dict[str, Any]]:
-        return self._ready_notes(user_id, 3000)
+        """Every note not deleted, newest first -- still being saved or left
+        failed too, as in SQLite. r169: only the ready ones came back here,
+        at most 3,000, so 「…」 and 「…」 missed the notes
+        that failed but kept the user's words (7 from August). Who wants only
+        the ready ones asks for them (index maintenance does)."""
 
-    def search_pool(self, user_id: str, limit: int = 3000) -> list[dict[str, Any]]:
-        return self._ready_notes(user_id, limit)
+        context = self._context_for_scope(user_id)
+        with self._transaction(context, bootstrap=False) as cursor:
+            cursor.execute(
+                """
+                SELECT legacy_id AS id, * FROM notes
+                WHERE deleted_at IS NULL
+                ORDER BY created_at DESC
+                """
+            )
+            rows = [dict(row) for row in cursor.fetchall()]
+        return [self._note_result(row, user_id) for row in rows]
 
     def _ready_notes(self, user_id: str, limit: int) -> list[dict[str, Any]]:
         context = self._context_for_scope(user_id)
@@ -1763,6 +1821,31 @@ class PostgresDatabase(PostgresLedger):
             reminders = [_row(row) for row in cursor.fetchall()]
         return [self._reminder_result(row, user_id) for row in reminders if row is not None]
 
+    def set_reminder_calendar(
+        self, reminder_id: int, user_id: str, added: bool
+    ) -> dict[str, Any] | None:
+        """r139: 加入行事曆 / 從行事曆移除 -- the reminder's own mark (a series'
+        for every week). One statement, so a series moving to its next time
+        (which locks the row) cannot lose it. None when it is not still to
+        come."""
+
+        context = self._context_for_scope(user_id)
+        with self._transaction(context, bootstrap=False) as cursor:
+            cursor.execute(
+                """
+                UPDATE reminders
+                SET resolution = CASE WHEN %s
+                        THEN COALESCE(resolution, '{}'::jsonb) || '{"calendar": true}'::jsonb
+                        ELSE COALESCE(resolution, '{}'::jsonb) - 'calendar' END,
+                    updated_at = now()
+                WHERE legacy_id = %s AND status IN ('scheduled', 'queued', 'sending')
+                RETURNING *
+                """,
+                (bool(added), reminder_id),
+            )
+            reminder = _row(cursor.fetchone())
+        return self._reminder_result(reminder, user_id) if reminder else None
+
     @staticmethod
     def _chat_message_result(row: dict[str, Any], scope_id: str) -> dict[str, Any]:
         result = dict(row)
@@ -2249,6 +2332,32 @@ class PostgresDatabase(PostgresLedger):
                 ),
             )
 
+    def conversation_events_of(
+        self, user_id: str, event_types: tuple[str, ...], *, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """r143: the events of these types (「…」…), oldest first."""
+
+        context = self._context_for_scope(user_id)
+        with self._transaction(context, bootstrap=False) as cursor:
+            cursor.execute(
+                """
+                SELECT role, event_type, content, intent, entities, action_status,
+                       source_message_id, created_at
+                FROM conversation_events
+                WHERE event_type = ANY(%s)
+                ORDER BY created_at DESC, id DESC LIMIT %s
+                """,
+                (list(event_types), max(1, int(limit))),
+            )
+            rows = [_row(row) for row in cursor.fetchall()]
+        events = []
+        for row in reversed(rows):
+            if row is None:
+                continue
+            row["entities"] = _json(row.get("entities"), {})
+            events.append(row)
+        return events
+
     def recent_conversation(
         self,
         user_id: str,
@@ -2522,6 +2631,13 @@ class PostgresDatabase(PostgresLedger):
     def _memory_result(memory: dict[str, Any]) -> dict[str, Any]:
         result = dict(memory)
         result["id"] = int(result["legacy_id"])
+        # r144: as SQLite has them -- the value as memory_value (the model's
+        # context read that name and so never saw a learned value), and the
+        # note by its number (a UUID here broke int() in _learned_search_hits).
+        result["memory_value"] = result.get("value", "")
+        if "target_note_legacy_id" in result:
+            legacy = result.pop("target_note_legacy_id")
+            result["target_note_id"] = int(legacy) if legacy is not None else None
         evidence = _json(result.get("evidence"), {})
         result["evidence_text"] = evidence.get("evidence_text", "")
         result["source_message_id"] = result.get("source_message_id") or evidence.get(
@@ -2641,6 +2757,16 @@ class PostgresDatabase(PostgresLedger):
                     ),
                 )
                 memory = _row(cursor.fetchone())
+            if memory is not None and memory.get("target_note_id") is not None:
+                # r144: the note by its number, as the caller knows it.
+                if target_note_id is not None:
+                    memory["target_note_legacy_id"] = target_note_id
+                else:  # kept from before (COALESCE above)
+                    cursor.execute(
+                        "SELECT legacy_id FROM notes WHERE id = %s", (memory["target_note_id"],)
+                    )
+                    note = _row(cursor.fetchone())
+                    memory["target_note_legacy_id"] = note["legacy_id"] if note else None
         if memory is None:
             raise RuntimeError("Learned memory was not saved")
         return self._memory_result(memory)
@@ -2650,9 +2776,13 @@ class PostgresDatabase(PostgresLedger):
         with self._transaction(context, bootstrap=False) as cursor:
             cursor.execute(
                 """
-                SELECT * FROM learned_memories WHERE status = 'active'
-                ORDER BY confidence DESC, (reinforcement_count - rejection_count) DESC,
-                         updated_at DESC, legacy_id DESC LIMIT %s
+                SELECT memory.*, note.legacy_id AS target_note_legacy_id
+                FROM learned_memories AS memory
+                LEFT JOIN notes AS note ON note.id = memory.target_note_id
+                WHERE memory.status = 'active'
+                ORDER BY memory.confidence DESC,
+                         (memory.reinforcement_count - memory.rejection_count) DESC,
+                         memory.updated_at DESC, memory.legacy_id DESC LIMIT %s
                 """,
                 (max(1, min(int(limit), 100)),),
             )
@@ -3252,7 +3382,7 @@ class PostgresDatabase(PostgresLedger):
                     original,
                     rewritten if rewritten != original else None,
                     sorted(set(source_kinds or target_kinds)),
-                    bool(re.search(r"\b(?:19|20)\d{2}\b", original)),
+                    bool(re.search(r"(?<!\d)(?:19|20)\d{2}(?!\d)", original)),  # r145
                     f"{outcome}:{reason}"[:500] if reason else outcome,
                 ),
             )
@@ -3444,35 +3574,3 @@ class PostgresDatabase(PostgresLedger):
                 if cached_path:
                     cached_paths.append(str(cached_path))
         return cached_paths
-
-    def claim_due_reminder(self, max_attempts: int) -> dict[str, Any] | None:
-        # The old API predates delivery records.  Production processing uses
-        # claim_next_delivery; keeping this as a fail-closed compatibility
-        # method prevents a caller from bypassing the delivery state machine.
-        del max_attempts
-        raise RuntimeError("Use claim_next_delivery for PostgreSQL reminder processing")
-
-    def complete_reminder(self, reminder_id: int) -> None:
-        context = self._require_active_context()
-        with self._transaction(context, bootstrap=False) as cursor:
-            cursor.execute(
-                """
-                UPDATE reminders SET status = 'sent', sent_at = now(), updated_at = now()
-                WHERE legacy_id = %s AND status = 'sending'
-                """,
-                (reminder_id,),
-            )
-
-    def fail_reminder(
-        self, reminder_id: int, attempts: int, error: str, max_attempts: int
-    ) -> None:
-        context = self._require_active_context()
-        status = "failed" if attempts >= max_attempts else "queued"
-        with self._transaction(context, bootstrap=False) as cursor:
-            cursor.execute(
-                """
-                UPDATE reminders SET status = %s, last_error = %s, updated_at = now()
-                WHERE legacy_id = %s AND status IN ('leased', 'sending', 'queued')
-                """,
-                (status, error[:2000], reminder_id),
-            )

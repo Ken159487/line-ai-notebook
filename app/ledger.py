@@ -98,7 +98,7 @@ _EXPENSE_WORDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("學習", "課程", ("課程", "學費", "補習", "上課", "線上課", "教材", "考試報名", "報名費")),
     ("人情", "紅包", ("包紅包", "紅包", "白包", "禮金", "份子錢")),
     ("人情", "禮物", ("禮物", "送禮", "伴手禮", "生日禮物")),
-    ("人情", "", ("請客", "請吃飯", "孝親", "給爸媽", "給媽媽", "給爸爸")),
+    ("人情", "", ("請客", "請吃飯", "孝親", "給爸媽", "給媽媽", "給爸爸", "零用錢", "零用金")),
     ("訂閱", "", ("netflix", "spotify", "icloud", "youtube premium", "disney+", "chatgpt",
                 "apple music", "kkbox", "訂閱", "月費", "會員費")),
     ("保險", "", ("保險", "保費", "勞保", "健保", "壽險", "車險")),
@@ -116,10 +116,25 @@ _INCOME_WORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("投資", ("股利", "股息", "配息", "利息", "賣股票", "獲利")),
     ("退款", ("退款", "退費", "退稅", "退貨", "退錢")),
     ("紅包", ("收到紅包", "拿到紅包", "收紅包", "壓歲錢")),
-    ("其他收入", ("收入", "進帳", "入帳", "中獎", "發票中獎", "賣掉", "賣了")),
+    # r157: 「…」 was spending of 其他; given (「…
+    # 」, _GIVE_RE) it is 人情.
+    ("其他收入", ("收入", "進帳", "入帳", "中獎", "發票中獎", "賣掉", "賣了", "零用錢", "零用金")),
 )
-# Said when the money comes in: 「…」「…」.
-_INCOME_VERB_RE = re.compile(r"收到|拿到|領到|領了|賺了|賺到|賺|進帳|入帳")
+# Said when the money comes in: 「…」「…」 (r157: 「…」 whole,
+# so the 有 is not left on the item).
+_INCOME_VERB_RE = re.compile(
+    r"有收到|有拿到|有領到|收到|拿到|領到|領了|賺了|賺到|賺|進帳|入帳"
+)
+# r157: money given to someone is spending, whatever it is called.
+_GIVE_RE = re.compile(r"^(?:給|包給|拿給|轉給)")
+# r157: the meal an item names, when its food word is the longer match
+# (「…」 was 餐飲 with no subcategory).
+_MEALS = (
+    ("早餐", ("早午餐", "早餐", "早點")),
+    ("午餐", ("午餐", "中餐", "午飯", "中飯")),
+    ("晚餐", ("晚餐", "晚飯", "宵夜", "消夜", "夜宵")),
+)
+_MEAL_WORD_RE = re.compile(r"早午餐|早餐|早點|午餐|中餐|午飯|中飯|晚餐|晚飯|宵夜|消夜|夜宵")
 
 # Shops and products whose names hold digits or numerals: masked before
 # amounts are read, so 「…」 is 60, not 50.
@@ -257,6 +272,18 @@ _WEEKDAY_BACK_RE = re.compile(
 )
 _PERIOD_WORD_RE = re.compile(r"凌晨|早上|上午|中午|下午|傍晚|晚上|半夜")
 _TIME_RE = re.compile(r"(?<![0-9])(?:[01]?\d|2[0-3])\s*[:：]\s*[0-5]\d(?![0-9])")
+# r157: a month said alone (「…」): the entry is for that month.
+_MONTH_ONLY_RE = re.compile(
+    r"(?<![0-9/])(?:(?P<year>20\d{2})\s*年\s*)?(?P<month>1[0-2]|0?[1-9]|十[一二]?|"
+    r"[一二三四五六七八九])\s*月份?(?!\s*(?:[0-9一二三四五六七八九十]|[號日底初中]))"
+)
+# r157: a day that starts a part of a list, 「…」;
+# not either end of a span (「…」).
+_LIST_DAY_RE = re.compile(
+    r"(?<![0-9/.:\-–—~～〜到至])(?P<month>1[0-2]|0?[1-9])\s*(?:/|月)\s*"
+    r"(?P<day>3[01]|[12][0-9]|0?[1-9])\s*[日號]?(?![0-9/])"
+    r"(?!\s*(?:[-–—~～〜]|到|至)\s*[0-9])"
+)
 
 
 @dataclass(frozen=True)
@@ -551,6 +578,15 @@ def _income_category(item: str) -> tuple[str, str] | None:
     return (best[1], best[2]) if best else None
 
 
+def meal_of(item: str) -> str:
+    """…"""
+
+    for meal, words in _MEALS:
+        if any(word in item for word in words):
+            return meal
+    return ""
+
+
 def merchant_of(item: str) -> str:
     lowered = item.lower()
     found = [name for name in _MERCHANTS if name in lowered]
@@ -587,6 +623,8 @@ def _clean_item(text: str) -> str:
     verb = _ITEM_VERB_RE.match(item)
     if verb and len(item) - verb.end() >= 2:
         item = item[verb.end():].strip()
+    # r157: 「…」 is 午餐 蛋炒飯.
+    item = re.sub(rf"^({_MEAL_WORD_RE.pattern})\s*(?:吃了|喝了|吃|喝)(?=\S)", r"\1 ", item)
     item = re.sub(r"\s+", " ", item)
     return item[:MAX_ITEM]
 
@@ -620,6 +658,8 @@ def _classify(
     rule = _learned_match(item, learned)
     if rule is not None and (kind_hint is None or rule.kind == kind_hint):
         return rule.kind, rule.category, rule.subcategory, True, True
+    if kind_hint is None and _GIVE_RE.match(item):
+        kind_hint = "expense"
     income = _income_category(item)
     expense = _expense_category(item)
     if kind_hint == "income" or (kind_hint is None and income and not (
@@ -634,7 +674,12 @@ def _classify(
         # A one-character word (飯, 書, 藥) only says enough on its own in a
         # short item: 「…」, not 「…」.
         evidence = len(word) >= 2 or len(item) <= 3
-        return "expense", expense[0], expense[1], True, evidence
+        subcategory = expense[1]
+        meal = meal_of(item) if expense[0] == "餐飲" else ""
+        if meal and subcategory in {"", "早餐", "午餐", "晚餐"}:
+            # 「…」 is lunch, though 三明治 is a breakfast word.
+            subcategory = meal
+        return "expense", expense[0], subcategory, True, evidence
     return "expense", OTHER_EXPENSE, "", False, False
 
 
@@ -683,19 +728,80 @@ def _one(
     )
 
 
+def _list_days(text: str) -> list[re.Match[str]]:
+    return list(_LIST_DAY_RE.finditer(text))
+
+
+def _month_said(body: str, today: date) -> tuple[date | None, tuple[int, int] | None]:
+    """r157: the day for an entry that names only its month: today in this
+    month, the first of an earlier one (a later one is last year's)."""
+
+    match = _MONTH_ONLY_RE.search(body)
+    if not match:
+        return None, None
+    month = _number_word(match.group("month"))
+    if not 1 <= month <= 12:
+        return None, None
+    year = int(match.group("year")) if match.group("year") else today.year
+    if not match.group("year") and month > today.month:
+        year -= 1
+    if (year, month) == (today.year, today.month):
+        return today, match.span()
+    day = _safe_date(year, month, 1)
+    return (day if day is not None and day <= today else None), match.span()
+
+
+_DAY_SPAN_RE = re.compile(
+    r"(?<![0-9/])(?P<month>1[0-2]|0?[1-9])\s*(?:/|月)\s*(?P<day>3[01]|[12][0-9]|0?[1-9])"
+    r"\s*[日號]?\s*(?:[-–—~～〜]|到|至)\s*(?:(?:1[0-2]|0?[1-9])\s*(?:/|月)\s*)?"
+    r"(?:3[01]|[12][0-9]|0?[1-9])\s*[日號]?(?![0-9])"
+)
+
+
+def _span_said(body: str, today: date) -> tuple[date | None, tuple[int, int] | None]:
+    """r157: an entry for a span of days (「…」) goes on its
+    first day; the end of the span was left on the item."""
+
+    match = _DAY_SPAN_RE.search(body)
+    if not match:
+        return None, None
+    return (
+        _looking_back(None, int(match.group("month")), int(match.group("day")), today),
+        match.span(),
+    )
+
+
 def parse_entries(
     text: str, today: date, learned: list[Learned] | None = None
 ) -> list[Draft] | None:
     """The entries a message records, or None when it is not bookkeeping."""
 
-    learned = learned or []
+    return _entries(text, today, learned or [])
+
+
+def _entries(
+    text: str,
+    today: date,
+    learned: list[Learned],
+    *,
+    explicit: bool = False,
+    limit: int = MAX_ENTRIES,
+) -> list[Draft] | None:
     raw = _normalize(text)
     if not raw or len(raw) > 120 or "\n" in raw.strip() and raw.count("\n") > MAX_ENTRIES:
         return None
     if _URL_RE.search(raw) or _ARITHMETIC_RE.fullmatch(raw):
         return None
+    # r170: a budget is no spending -- 「…」 was recorded as a
+    # NT$3,000 expense; 「…」 is spending.
+    if mentions_budget(raw):
+        return None
+    # r157: more than one day is a list by day (parse_batch); read as one, every
+    # entry went on the first day and 「…」 became part of an item.
+    if len({(m.group("month"), m.group("day")) for m in _list_days(raw)}) > 1:
+        return None
     trigger = _TRIGGER_RE.match(raw)
-    explicit = trigger is not None
+    explicit = explicit or trigger is not None
     body = raw[trigger.end():] if trigger else raw
     kind_hint: Kind | None = None
     if trigger and "收入" in trigger.group(0):
@@ -706,7 +812,11 @@ def parse_entries(
         return None
     if _TIME_RE.search(body):
         body = _TIME_RE.sub(lambda m: " " * len(m.group(0)), body)
-    day, day_span = find_day(body, today)
+    day, day_span = _span_said(body, today)
+    if day_span is None:
+        day, day_span = find_day(body, today)
+    if day_span is None:
+        day, day_span = _month_said(body, today)
     if day_span is not None and day is None:
         return None
     occurred_on = day or today
@@ -718,7 +828,7 @@ def parse_entries(
         kind_hint = "income"
     masked = _mask(body)
     amounts = _amounts(masked)
-    if not amounts or len(amounts) > MAX_ENTRIES:
+    if not amounts or len(amounts) > limit:
         return None
     if len(amounts) == 1:
         read = _one(body, amounts[0], 0, explicit=explicit, kind_hint=kind_hint, learned=learned)
@@ -744,6 +854,78 @@ def parse_entries(
             drafts.append(read[0])
             start = cut_at
     return [replace(draft, occurred_on=occurred_on, account=account) for draft in drafts]
+
+
+# --- a list by day (r157) ----------------------------------------------------------
+
+# Entries one list may hold, and on one day of it.
+MAX_BATCH = 100
+MAX_DAY_ENTRIES = 8
+# Asking for it to be recorded, anywhere in the list: 「…」.
+_BATCH_ASK_RE = re.compile(
+    r"(?:請|麻煩)?(?:幫我|幫忙)?(?:記成帳|記到帳本|記帳|記下來|記起來)(?:吧|喔|好嗎|一下)?"
+)
+
+
+@dataclass(frozen=True)
+class Batch:
+    """Entries over several days, 「…」. `asked`: the
+    message asks for them to be recorded (else Nota asks first)."""
+
+    drafts: tuple[Draft, ...]
+    asked: bool
+
+    @property
+    def first(self) -> date:
+        return min(draft.occurred_on for draft in self.drafts)
+
+    @property
+    def last(self) -> date:
+        return max(draft.occurred_on for draft in self.drafts)
+
+    @property
+    def days(self) -> int:
+        return len({draft.occurred_on for draft in self.drafts})
+
+
+def parse_batch(
+    text: str, today: date, learned: list[Learned] | None = None
+) -> Batch | None:
+    """r157: a list of entries by day, or None. Each part after a day is read
+    as one message on that day; any part with money that does not read
+    leaves the whole list alone, so nothing is half recorded. 11/27: a pasted
+    month of meals (27 days, 54 entries) became a note, and 「…
+」 five entries, the rest dropped."""
+
+    raw = _normalize(text)
+    if not raw or len(raw) > 4000 or _URL_RE.search(raw) or _REMINDER_RE.search(raw):
+        return None
+    days = _list_days(raw)
+    if len({(m.group("month"), m.group("day")) for m in days}) < 2:
+        return None
+    asked = bool(_BATCH_ASK_RE.search(raw) or _TRIGGER_RE.match(raw))
+    if _amounts(_mask(_BATCH_ASK_RE.sub(" ", raw[: days[0].start()]))):
+        return None
+    drafts: list[Draft] = []
+    for index, mark in enumerate(days):
+        end = days[index + 1].start() if index + 1 < len(days) else len(raw)
+        part = _BATCH_ASK_RE.sub(" ", raw[mark.end(): end]).strip(" ：:，,、;；。.\n")
+        if not part or not _amounts(_mask(part)):
+            continue
+        day = _looking_back(
+            None, _number_word(mark.group("month")), _number_word(mark.group("day")), today
+        )
+        if day is None:
+            return None
+        read = _entries(part, day, learned or [], explicit=asked, limit=MAX_DAY_ENTRIES)
+        if not read or any(not draft.item for draft in read):
+            return None
+        drafts.extend(replace(draft, occurred_on=day) for draft in read)
+        if len(drafts) > MAX_BATCH:
+            return None
+    if len(drafts) < 2 or len({draft.occurred_on for draft in drafts}) < 2:
+        return None
+    return Batch(tuple(drafts), asked)
 
 
 # --- commands -------------------------------------------------------------------
@@ -772,13 +954,24 @@ def entry_label(entry_id: int) -> str:
 # 「…」「…」. In a group they come without an @ mention.
 _BUTTON_RE = re.compile(
     r"^看(?:(?:20\d{2}年)?(?:1[0-2]|[1-9])月|今天|昨天|本週|上週|今年|去年|最近[1-9]\d?天|"
-    r"(?:1[0-2]|[1-9])/(?:3[01]|[12]\d|[1-9]))(?:[一-鿿]{1,6})?(?:帳本|明細|的帳)?$"
+    r"(?:1[0-2]|[1-9])/(?:3[01]|[12]\d|[1-9])(?:–(?:1[0-2]|[1-9])/(?:3[01]|[12]\d|[1-9]))?)"
+    r"(?:[一-鿿]{1,6})?(?:帳本|明細|的帳)?$"
+)
+# r157: what a list's cards send: 「…」「…」「…」
+# 「…」「…」.
+BATCH_COMMAND_RE = re.compile(
+    r"^(?:(?P<verb>記下|刪除|確定刪除)這\s*(?P<count>\d{1,3})\s*筆帳"
+    r"|(?P<other>不用記這些帳|保留這些帳))$"
 )
 
 
 def is_ledger_button(text: str) -> bool:
     said = re.sub(r"\s+", " ", _normalize(text))
-    return ledger_command(said) is not None or bool(_BUTTON_RE.fullmatch(said))
+    return (
+        ledger_command(said) is not None
+        or bool(_BUTTON_RE.fullmatch(said))
+        or bool(BATCH_COMMAND_RE.fullmatch(said))
+    )
 
 
 def is_known_item(item: str) -> bool:
@@ -937,8 +1130,9 @@ def follow_up(text: str, today: date) -> FollowUp | None:
 # --- help ---------------------------------------------------------------------------
 
 _HELP_RE = re.compile(
-    r"^(?:我要|我想|想|要|開始|可以|能|會)?(?:怎麼|如何)?(?:用)?記帳(?:嗎|功能|說明|教學|怎麼用|"
-    r"要怎麼說|怎麼說|的方法|範例)?[?？。！!]*$"
+    # r145: 「…」「…」.
+    r"^(?:我要|我想|想|要|開始|你?(?:可以|能|會))?(?:幫我)?(?:怎麼|如何)?(?:用)?記帳(?:嗎|功能|"
+    r"說明|教學|怎麼用|要怎麼說|怎麼說|的方法|範例)?[?？。！!]*$"
     r"|^(?:記帳(?:要)?怎麼(?:用|記|說)|怎麼記一筆帳?|你(?:可以|能|會)記帳嗎)[?？。！!]*$"
 )
 
@@ -965,7 +1159,7 @@ def from_minor(minor: int) -> Decimal:
 
 # --- asking about the ledger ----------------------------------------------------------
 
-View = Literal["day", "period", "category", "list"]
+View = Literal["day", "period", "category", "list", "count", "most"]
 
 
 @dataclass(frozen=True)
@@ -982,6 +1176,8 @@ class Query:
     word: str = ""
     # A whole month (the cards compare it with the month before).
     month: bool = False
+    # r157: how 「…」「…」 asked it (吃, 喝, 買, 去), for the answer.
+    verb: str = ""
 
 
 WEEKDAYS = "一二三四五六日"
@@ -994,6 +1190,11 @@ _RANGE_RE = re.compile(
     r"|(?P<last_month>上個月|上月)"
     r"|(?P<this_year>今年)|(?P<last_year>去年)"
     r"|最近\s*(?P<days>[1-9][0-9]?|十|[一二兩三四五六七八九])\s*天"
+    # r157: a span of days, as the period card's own button says it
+    # (「…」); it was read as 11/1 alone, then not at all.
+    r"|(?P<from_month>1[0-2]|0?[1-9])\s*(?:/|月)\s*(?P<from_day>3[01]|[12][0-9]|0?[1-9])"
+    r"\s*[日號]?\s*(?:[-–—~～〜]|到|至)\s*(?:(?P<to_month>1[0-2]|0?[1-9])\s*(?:/|月)\s*)?"
+    r"(?P<to_day>3[01]|[12][0-9]|0?[1-9])\s*[日號]?(?![0-9])"
     r"|(?:(?P<year>20\d{2})\s*年\s*)?(?P<month>" + _MONTH_NUMBER + r")\s*月份?"
     r"|(?P<md_month>1[0-2]|0?[1-9])\s*/\s*(?P<md_day>3[01]|[12][0-9]|0?[1-9])(?![0-9])"
 )
@@ -1011,8 +1212,8 @@ _NOT_ASK_RE = re.compile(
     r"多少時間|多久|幾分鐘|幾小時|幾天|幾次|多少次|多少人|幾個人|提醒|行程|照片|相片|檔案|連結"
 )
 _ASK_LEAD_RE = re.compile(
-    r"^(?:請|麻煩)?(?:幫我)?(?:看一下|看看|查一下|查查|算一下|算算|統計|整理|列出|給我看|"
-    r"我想看|我要看|看|查|顯示)?"
+    r"^(?:現在|那)?(?:請|麻煩)?(?:幫我)?(?:告訴我|跟我說|看一下|看看|查一下|查查|算一下|算算|"
+    r"統計|整理|列出|給我看|我想看|我要看|看|查|顯示)?"
 )
 _ASK_FILLER_RE = re.compile(
     r"我|在|上面|上|的|了|錢|總共|一共|全部|所有|共|費用|費|呢|啊|啦|嗎|[?？]|給我看|一下|多少"
@@ -1069,6 +1270,23 @@ def _range(match: re.Match[str], today: date) -> tuple[date, date, str, bool]:
     if groups["days"]:
         days = _number_word(groups["days"])
         return today - timedelta(days=days - 1), today + timedelta(days=1), f"最近 {days} 天", False
+    if groups["from_month"]:
+        first_month, first_day = int(groups["from_month"]), int(groups["from_day"])
+        last_month = int(groups["to_month"] or first_month)
+        last_day = int(groups["to_day"])
+        # The span starts looking back; it may end ahead (「…」 on 11/27).
+        first = _looking_back(None, first_month, first_day, today)
+        if first is None:
+            raise ValueError("no such day")
+        year = first.year if (last_month, last_day) >= (first_month, first_day) else first.year + 1
+        last = _safe_date(year, last_month, last_day)
+        if last is None or last < first:
+            raise ValueError("no such span")
+        label = f"{first.month}/{first.day}–{last.month}/{last.day}"
+        whole = first.day == 1 and last + timedelta(days=1) == next_month_start(first)
+        if whole:
+            label = month_query(first.year, first.month, today).label
+        return first, last + timedelta(days=1), label, whole
     if groups["md_month"]:
         day = _looking_back(None, int(groups["md_month"]), int(groups["md_day"]), today)
         if day is None:
@@ -1137,6 +1355,164 @@ def parse_query(text: str, today: date) -> Query | None:
     return Query("period", start, end, label, month=whole)
 
 
+# --- how often (r157) --------------------------------------------------------------
+
+_TIMES_RE = re.compile(r"幾次|多少次|幾回")
+_MOST_RE = re.compile(r"最多次|最常|次數最多|(?:吃|喝|買|去|點)最多")
+_TALLY_VERBS = ("吃", "喝", "買", "去", "搭", "坐", "叫", "點", "加")
+_TALLY_FILLER_RE = re.compile(
+    r"我|們|了|的|總共|一共|共|嗎|呢|啊|啦|在|有|東西|什麼|甚麼|哪些|哪一種|哪種|哪一家|哪家|"
+    r"哪一個|哪個|哪裡|是|最|次|過|到|錢|一下|看看|告訴|跟|說|請問|現在|那"
+)
+_NOT_TALLY_RE = re.compile(r"提醒|行程|照片|相片|檔案|連結|記事|運動|睡|醒|上課|開會")
+
+
+def tally_name(item: str) -> str:
+    """The item as 「…」 names it: without its meal or verb
+    (「…」「…」 are both 蛋炒飯)."""
+
+    name = _MEAL_WORD_RE.sub("", item).strip()
+    name = re.sub(r"^(?:吃了|喝了|買了|吃|喝|買)", "", name)
+    return re.sub(r"\s+", "", name)
+
+
+def tally_key(item: str) -> str:
+    """What 「…」 counts the item as (tally_name, lower case)."""
+
+    return tally_name(item).lower()
+
+
+def has_amount(text: str) -> bool:
+    return bool(_amounts(_mask(_normalize(text))))
+
+
+def amounts_said(text: str) -> set[Decimal]:
+    """r170: every amount in the words -- what a model's amount is checked
+    against."""
+
+    return {found.value for found in _amounts(_mask(_normalize(text)))}
+
+
+def parse_tally(text: str, today: date) -> Query | None:
+    """r157: 「…」 (view count, the item in `word`) and 「…
+」 (view most). Without a period it is this month. 11/27:
+    the first was answered by the model from the chat, the second as the
+    month's total. A 「…」 about anything but spending (提醒、運動) is not
+    taken; whether the word is ever in the ledger the flow decides."""
+
+    said = re.sub(r"\s+", "", _normalize(text)).strip("。！!～~?？")
+    if not said or len(said) > 40 or _URL_RE.search(said) or _NOT_TALLY_RE.search(said):
+        return None
+    times, most = _TIMES_RE.search(said), _MOST_RE.search(said)
+    if not (times or most) or _REMINDER_RE.search(said) or _FUTURE_RE.search(said):
+        return None
+    period = _RANGE_RE.search(said)
+    rest = said
+    for found in (period, times, most, _ASK_RE.search(said)):
+        if found is not None:
+            rest = rest.replace(found.group(0), " ", 1)
+    rest = re.sub(r"\s+", "", _TALLY_FILLER_RE.sub(" ", _ASK_LEAD_RE.sub("", rest.strip())))
+    verb = next((v for v in _TALLY_VERBS if v in rest or (most and v in most.group(0))), "")
+    meal = meal_of(rest)
+    rest = _MEAL_WORD_RE.sub("", rest)
+    named = category_named(rest) if rest and rest not in _TALLY_VERBS else None
+    if named is None and rest:
+        bare = re.sub("|".join(_TALLY_VERBS), "", rest)
+        named = category_named(bare) if bare else None
+        rest = "" if named else bare
+    else:
+        rest = ""
+    try:
+        if period is not None:
+            start, end, label, whole = _range(period, today)
+        else:
+            this_month = month_query(today.year, today.month, today)
+            start, end, label, whole = this_month.start, this_month.end, this_month.label, True
+    except ValueError:
+        return None
+    category, subcategory = (named[1], named[2]) if named else ("", "")
+    if meal:
+        category, subcategory = "餐飲", meal
+    if most:
+        if rest:
+            return None
+        if not category:
+            if verb == "吃":
+                category = "餐飲"
+            elif verb == "喝":
+                category, subcategory = "餐飲", "飲料"
+            elif verb != "買":
+                return None
+        return Query("most", start, end, label, category, subcategory, month=whole, verb=verb)
+    if not (rest or category) or len(rest) > 12 or re.search(r"[0-9]", rest):
+        return None
+    # Spending is said with what was done (吃了幾次、去了幾次) or its category;
+    # 「…」 is neither.
+    if not (verb or category):
+        return None
+    return Query("count", start, end, label, category, subcategory, rest, whole, verb)
+
+
+def asks_for_list(text: str) -> bool:
+    """「…」「…」: the entries, not the sum."""
+
+    return bool(_LISTED_RE.search(_normalize(text)))
+
+
+_YEAR_SAID_RE = re.compile(r"20\d{2}\s*(?:年|[/.-])|去年|前年|今年|明年")
+
+
+# What makes a period's name another's: 「…」「…」, 「…」「…」
+# 「…」.
+_MORE_BEFORE = "上大"
+_MORE_AFTER = "一二三四五六日天末初底中旬0123456789"
+
+
+def period_said(text: str, today: date) -> tuple[date, date] | None:
+    """r179: the first and last day of the one period a message names (「…」
+    「…」「…」), as parse_query works it out. Which days that is is
+    arithmetic: the model, asked to delete 「…」 on 12/1, gave
+    2023-11-24 to 11-30. None when the words name none, or more than one."""
+
+    said = re.sub(r"\s+", "", _normalize(text))
+    found = list(_RANGE_RE.finditer(said))
+    if len(found) != 1:
+        return None
+    start, end = found[0].span()
+    if said[max(0, start - 1):start] in tuple(_MORE_BEFORE) or said[end:end + 1] in tuple(
+        _MORE_AFTER
+    ):
+        return None
+    query = parse_query(f"{found[0].group(0)}花了多少", today)
+    return (query.start, query.end - timedelta(days=1)) if query is not None else None
+
+
+def names_year(text: str) -> bool:
+    return bool(_YEAR_SAID_RE.search(_normalize(text)))
+
+
+def anchor_period(first: date, last: date, today: date) -> tuple[date, date]:
+    """r157: a period the model read from words with no year, put in the
+    year the words mean (looking back, as parse_query reads them). Groq gave
+    「…」 on 2026-11-27 as 2023-11. A period in this year is left as read
+    (one still ahead is turned down by its caller, not moved a year back)."""
+
+    if first.year == today.year:
+        return first, last
+    start = _looking_back(None, first.month, first.day, today) or first
+    year = start.year if (last.month, last.day) >= (first.month, first.day) else start.year + 1
+    end = _safe_date(year, last.month, last.day) or last
+    return start, end
+
+
+def anchor_day(day: date, today: date) -> date:
+    """anchor_period for one day."""
+
+    if day.year == today.year:
+        return day
+    return _looking_back(None, day.month, day.day, today) or day
+
+
 # --- what Gemini read, when the local reading found nothing (r138) -----------------
 
 
@@ -1193,3 +1569,122 @@ def query_from(first: date, last: date, word: str, today: date) -> Query | None:
     if first == last:
         return Query("day", first, end, label)
     return Query("period", first, end, label, month=whole)
+
+
+# --- budgets (r170) ------------------------------------------------------------------
+#
+# A monthly budget for one expense category or for all spending (category
+# ""), kept month after month (docs/ai/LEDGER_PLAN.md, the second version;
+# the user 11/29: 「…」). The plain ways of saying it are read here; the
+# rest the reading model reads (understanding: budget_money), checked the
+# same way.
+
+BUDGET_WORD = "預算"
+# 「…」「…」 are spending, not a budget.
+_SPENT_OUTSIDE_RE = re.compile(r"預算外|超出預算|超過預算|超支")
+_TOTAL_WORDS = frozenset({"", "總", "總共", "整體", "全部", "所有", "全", "整個", "每月"})
+_BUDGET_MONTH = r"(?:每個?月|這個?月|本月|一個月|每月|月)?"
+_BUDGET_WHAT = r"(?P<cat>[^\d\s，,。！!？?：:=]{0,8}?)"
+_BUDGET_SET_RE = re.compile(
+    rf"^(?:請|幫我)?(?:設定|設成|設|把|將)?{_BUDGET_MONTH}{_BUDGET_WHAT}(?:的)?{_BUDGET_MONTH}預算"
+    r"(?:是|為|設為|設成|設定為|設定成|設定|設|改成|改為|改|調成|調到|調整為|調整成|定為|定在|訂為|"
+    # 「…」 keeps its comma (the pick buttons write amounts so).
+    r"=|：|:)?\s*(?P<amount>[^，。！!？?]+?)\s*(?:就好|好了|吧|喔|唷)?[。！!]*$"
+)
+_BUDGET_SHOW_RE = re.compile(
+    rf"^(?:看|查|查看|列出|看一下|我的|我)?{_BUDGET_MONTH}{_BUDGET_WHAT}(?:的)?{_BUDGET_MONTH}預算"
+    r"(?:還剩多少|還剩下多少|剩多少|剩下多少|還有多少|用了多少|用多少了?|用到多少|是多少|多少|"
+    r"如何|怎麼樣|怎樣|狀況|情況|進度|有哪些|設了哪些|有多少)?(?:呢|啊|嗎)?[?？。！!]*$"
+)
+_BUDGET_SHOW_LEFT_RE = re.compile(r"^(?:還剩|剩下?)多少預算[?？]*$")
+_BUDGET_CLEAR_RE = re.compile(
+    rf"^(?:請|幫我)?(?:取消|刪除|刪掉|移除|不要|拿掉|清除|清掉){_BUDGET_MONTH}{_BUDGET_WHAT}"
+    rf"(?:的)?{_BUDGET_MONTH}預算(?:了)?[。！!]*$"
+)
+_BUDGET_CLEAR_AFTER_RE = re.compile(
+    rf"^{_BUDGET_MONTH}{_BUDGET_WHAT}(?:的)?{_BUDGET_MONTH}預算"
+    r"(?:取消|刪除|刪掉|不用了|不要了|拿掉)(?:了)?[。！!]*$"
+)
+
+
+@dataclass(frozen=True)
+class BudgetCommand:
+    """「…」 (set), 「…」 (show), 「…」
+    (clear). category "" is all spending; None a word that names no expense
+    category (asked about); subcategory the part said (「…」 is 餐飲's)."""
+
+    action: Literal["set", "show", "clear"]
+    category: str | None
+    said: str = ""
+    subcategory: str = ""
+    amount_minor: int = 0
+
+
+def mentions_budget(text: str) -> bool:
+    """A budget is talked about -- not spending outside one."""
+
+    return BUDGET_WORD in text and not _SPENT_OUTSIDE_RE.search(text)
+
+
+# What a limit on spending is said with (「…」「…」「…
+# 」). The reading model took 「…」 for a budget (11/29):
+# saving is no limit on spending.
+_SPENDING_LIMIT_RE = re.compile(
+    r"預算|花|用|支出|開銷|開支|消費|控制|不要超過|不超過|別超過|最多|上限|額度|省"
+)
+
+
+def talks_of_spending(text: str) -> bool:
+    """r170: the words are about a limit on spending -- what a budget the
+    model read must be said with."""
+
+    return bool(_SPENDING_LIMIT_RE.search(_normalize(text)))
+
+
+def budget_category(said: str) -> tuple[str | None, str]:
+    """…"" for the whole
+    month, None for words that name no expense category."""
+
+    word = re.sub(r"^的+|的+$", "", _normalize(said)).strip()
+    if word in _TOTAL_WORDS:
+        return "", ""
+    named = category_named(word)
+    if named is not None and named[0] == "expense":
+        return named[1], named[2]
+    return None, ""
+
+
+def _one_amount(text: str) -> Decimal | None:
+    """The amount when the words are that amount and nothing else."""
+
+    found = _amounts(text)
+    if len(found) != 1:
+        return None
+    rest = (text[:found[0].start] + text[found[0].end:]).strip(" 元塊整")
+    return found[0].value if not rest else None
+
+
+def parse_budget(text: str) -> BudgetCommand | None:
+    raw = re.sub(r"\s+", " ", _normalize(text)).strip()
+    if not mentions_budget(raw) or len(raw) > 40:
+        return None
+    compact = raw.replace(" ", "")
+    for pattern in (_BUDGET_CLEAR_RE, _BUDGET_CLEAR_AFTER_RE):
+        found = pattern.match(compact)
+        if found:
+            category, sub = budget_category(found.group("cat"))
+            return BudgetCommand("clear", category, found.group("cat"), sub)
+    found = _BUDGET_SET_RE.match(raw)
+    if found:
+        value = _one_amount(found.group("amount"))
+        if value is not None:
+            category, sub = budget_category(found.group("cat"))
+            minor = int((value * 100).to_integral_value())
+            return BudgetCommand("set", category, found.group("cat"), sub, minor)
+    if _BUDGET_SHOW_LEFT_RE.match(compact):
+        return BudgetCommand("show", "")
+    found = _BUDGET_SHOW_RE.match(compact)
+    if found:
+        category, sub = budget_category(found.group("cat"))
+        return BudgetCommand("show", category, found.group("cat"), sub)
+    return None

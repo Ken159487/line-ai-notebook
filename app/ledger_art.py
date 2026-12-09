@@ -7,9 +7,12 @@ boxes; only an image with `animated: true` moves, at most ten in a message,
 each under 300 KB. So these parts are images, on the canvas's timeline (the
 icons' one): 0.35 s still, about a second of movement, 1.6 s in all.
 
-- A digit is a reel of random digits that slows down and stops on the right
-  one; the reels stop left to right. Other characters (「…」「…」「…」)
-  stand still.
+- A number is not there at first (r175: 「…」). Its
+  characters drop in left to right, the comma with them; each digit's place
+  scrambles through symbols and digits in grey, and then the way iOS changes
+  a number (the user's own rolling-digits, a port of rolly) the scramble
+  leaves downward while the right digit drops in and springs into place, left
+  to right. Words before the number (「…」) stand still.
 - A bar grows from nothing to its length; the weekly bars one after another.
 
 Each image is drawn on the colour it sits on (no transparency), in a small
@@ -24,8 +27,9 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
+import math
 import random
+import threading
 import uuid
 from collections.abc import Callable, Sequence
 from functools import lru_cache
@@ -33,21 +37,42 @@ from pathlib import Path
 from typing import Any
 
 from itsdangerous import BadSignature, URLSafeSerializer
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 SCALE = 3
-FRAME_MS = 40
+# r174: 「…」 -- 50 a second (it was 25). LINE does not play an
+# animated image over 300 KB: at 50, in 16 colours, the cards' images stay
+# under it; a larger one takes fewer frames.
+FPS = 50
+FEWER_FPS = (40, 30)
+COLOURS = 16
+FRAME_MS = round(1000 / FPS)
+MAX_BYTES = 290 * 1024
 SECONDS = 1.6
 ROLL_START = 0.35
-LAND_FIRST = 0.95
-LAND_STEP = 0.07
-LAND_LAST = 1.4
+CASCADE = 0.15  # the columns start left to right across this long
+# r175: then each digit's place scrambles until it settles, the first at
+# SETTLE_FIRST and the last SETTLE_SPREAD later: time left to spring home.
+SETTLE_FIRST = 0.8
+SETTLE_SPREAD = 0.3
+CHANGE = 0.06  # a new scrambled character this often
+SCRAMBLE = "#$%&@?*+=<>0123456789"
+SCRAMBLE_INK = 0.65  # how much of the number's colour a scrambled one has
+# rolling-digits.js's constants: offsets and blur in line heights, and each
+# channel's spring as (response, damping).
+ENTRY = 0.59375
+BORN = 0.3984375
+SIGMA = 0.16
+SPRINGS = ((0.353, 0.55), (0.278, 1.0), (0.276, 1.0), (0.398, 0.91))  # dy, scale, alpha, blur
 GROW_START = 0.35
 GROW_SECONDS = 0.9
 GROW_STEP = 0.06
 ART_SALT = "nota-ledger-art"
+# Bump when the drawing changes. An image is named by what it shows, so without
+# this the Pi's copy and the phone's (LINE keeps one by address) are the old
+# drawing for any amount seen before.
+ART_VERSION = "2"
 MAX_TOKEN = 1500
-MAX_BYTES = 300_000
 FONTS = {
     True: ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", "DejaVuSans-Bold.ttf"),
     False: ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", "DejaVuSans.ttf"),
@@ -68,7 +93,6 @@ def _bezier(x1: float, y1: float, x2: float, y2: float) -> Callable[[float], flo
     return ease
 
 
-ROLL_EASE = _bezier(0.2, 0.55, 0.25, 1)
 GROW_EASE = _bezier(0.2, 0.7, 0.3, 1)
 
 
@@ -102,29 +126,73 @@ def grown(t: float, index: int = 0) -> float:
 
 # --- rolling text ------------------------------------------------------------------
 
+# A digit at a moment: (offset down in line heights, scale, opacity, blur).
+State = tuple[float, float, float, float]
+REST: State = (0.0, 1.0, 1.0, 0.0)
+ABOVE: State = (-ENTRY, BORN, 0.0, SIGMA)  # where a character comes from
+BELOW: State = (ENTRY, BORN, 0.0, SIGMA)  # where a scrambled one goes
+
+
+def spring(t: float, response: float, damping: float) -> float:
+    """A spring's step response: 0 at the start, 1 when settled."""
+
+    if t <= 0:
+        return 0.0
+    w = 2 * math.pi / response
+    if damping >= 1:
+        return 1 - math.exp(-w * t) * (1 + w * t)
+    wd = w * math.sqrt(1 - damping * damping)
+    return 1 - math.exp(-damping * w * t) * (
+        math.cos(wd * t) + (damping * w / wd) * math.sin(wd * t)
+    )
+
+
+def _between(start: State, end: State, t: float) -> State:
+    dy, scale, alpha, blur = (
+        a + (b - a) * spring(t, *channel)
+        for a, b, channel in zip(start, end, SPRINGS, strict=True)
+    )
+    return dy, scale, alpha, blur
+
+
+@lru_cache(maxsize=128)
+def _faded(alpha: float) -> list[int]:
+    """The table that fades a mask to `alpha` (given to two places)."""
+
+    return [round(value * alpha) for value in range(256)]
+
 
 class Roller:
-    """One line of text whose digits roll: where each character sits, and how
-    to draw it at a moment."""
+    """One line of text that drops in and unscrambles: where each character
+    sits, and how to draw it at a moment."""
 
-    def __init__(self, text: str, size: int, bold: bool, seed: str) -> None:
+    def __init__(self, text: str, size: int, bold: bool) -> None:
         self.text = text
         self.font = font(size * SCALE, bold)
         self.size = size * SCALE
         self.cell = round(self.size * 1.18)
         self.ascent = round(self.size * 0.95)
-        rng = random.Random(seed)
-        self.reels: list[list[str] | None] = []
-        column = 0
-        for ch in text:
-            if ch.isdigit():
-                length = 9 + 2 * column
-                self.reels.append([str(rng.randrange(10)) for _ in range(length - 1)] + [ch])
-                column += 1
-            else:
-                self.reels.append(None)
+        last = max(1, len(text) - 1)
+
+        def frame(seconds: float) -> float:
+            # In whole frames, so the columns pass through the same states and
+            # one worked out once serves them all.
+            return round(seconds * FPS) / FPS
+
+        # For each character, the comma too: what it is, when it appears and,
+        # for a digit, when it stops scrambling.
+        self.columns: list[tuple[str, float, float]] = [
+            (ch, frame(ROLL_START + CASCADE * column / last),
+             frame(SETTLE_FIRST + SETTLE_SPREAD * column / last))
+            for column, ch in enumerate(text)
+        ]
         self.digit_width = max(self.font.getlength(d) for d in "0123456789")
-        self._strips: dict[tuple[Any, ...], Image.Image] = {}
+        # Room around a digit for its blur and travel; further out it has all
+        # but faded, and every pixel here is worked on in every frame.
+        self.pad_x = round(self.cell * 0.3)
+        self.pad_y = round(self.cell * 0.25)
+        self._masks: dict[str, Image.Image] = {}
+        self._moved: dict[tuple[str, State], Image.Image] = {}
 
     def advance(self, ch: str) -> float:
         return self.digit_width if ch.isdigit() else self.font.getlength(ch)
@@ -133,43 +201,93 @@ class Roller:
     def width(self) -> float:
         return sum(self.advance(ch) for ch in self.text)
 
-    def _strip(self, column: int, fill: tuple[int, int, int],
-               background: tuple[int, int, int]) -> Image.Image:
-        """A reel drawn once, top to bottom; a frame shows a window of it."""
+    def scrambled(self, column: int, t: float) -> str:
+        """What a column shows while it scrambles: the same for the same
+        drawing every time it is made."""
 
-        key = (column, fill, background)
-        strip = self._strips.get(key)
-        if strip is None:
-            reel = [r for r in self.reels if r is not None][column]
-            width = round(self.digit_width)
-            strip = Image.new("RGB", (width, self.cell * (len(reel) + 1)), background)
-            strip_draw = ImageDraw.Draw(strip)
-            for index, digit in enumerate(reel):
-                strip_draw.text((width / 2, index * self.cell + self.ascent), digit,
-                                font=self.font, fill=fill, anchor="ms")
-            self._strips[key] = strip
-        return strip
+        step = int(t / CHANGE + 1e-6)
+        return random.Random(f"{self.text}:{column}:{step}").choice(SCRAMBLE)
+
+    def layers(self, column: int, t: float) -> list[tuple[str, State, bool]]:
+        """What one column shows at `t`, each with whether it is scrambled;
+        nothing before its time."""
+
+        ch, appear, settle = self.columns[column]
+        if t <= appear:
+            return []
+        if not ch.isdigit():
+            return [(ch, _between(ABOVE, REST, t - appear), False)]
+        if t <= settle:
+            return [(self.scrambled(column, t), _between(ABOVE, REST, t - appear), True)]
+        leaving = _between(_between(ABOVE, REST, settle - appear), BELOW, t - settle)
+        return [(self.scrambled(column, settle), leaving, True),
+                (ch, _between(ABOVE, REST, t - settle), False)]
+
+    def _mask(self, ch: str) -> Image.Image:
+        mask = self._masks.get(ch)
+        if mask is None:
+            width = round(self.advance(ch))
+            mask = Image.new("L", (width + 2 * self.pad_x, self.cell + 2 * self.pad_y), 0)
+            ImageDraw.Draw(mask).text((self.pad_x + width / 2, self.pad_y + self.ascent), ch,
+                                      font=self.font, fill=255, anchor="ms")
+            self._masks[ch] = mask
+        return mask
+
+    def _place(self, image: Image.Image, ch: str, state: State, x: float, top: int,
+               fill: tuple[int, int, int]) -> None:
+        dy, scale, alpha, blur = state
+        if alpha < 0.02:
+            return
+        key = (ch, (round(dy, 3), round(scale, 3), round(alpha, 2), round(blur, 3)))
+        mask = self._moved.get(key)  # the state rounded, so frames share it
+        if mask is None:
+            mask = self._moved[key] = self._worked(*key)
+        image.paste(fill, (round(x) - self.pad_x, top - self.pad_y), mask)
+
+    def _worked(self, ch: str, state: State) -> Image.Image:
+        """The digit as it looks in one state."""
+
+        dy, scale, alpha, blur = state
+        mask = self._mask(ch)
+        down, soft = dy * self.cell, blur * self.cell
+        # Within half a pixel of its place it is simply there: the same frame
+        # again, which the APNG keeps once.
+        if abs(down) >= 0.5 or abs(scale - 1) >= 0.005 or alpha < 0.98 or soft >= 0.5:
+            # A blurred digit is worked at half size: no one can tell, and it
+            # is four times quicker on the Pi.
+            half = 2 if soft > 4 else 1
+            small = mask.reduce(half) if half > 1 else mask
+            cx, cy = mask.width / 2 / half, mask.height / 2 / half
+            # Output to input: scale about the digit's centre, then move down.
+            small = small.transform(
+                small.size, Image.Transform.AFFINE,
+                (1 / scale, 0, cx - cx / scale, 0, 1 / scale, cy - (cy + down / half) / scale),
+                resample=Image.Resampling.BILINEAR,
+            )
+            if soft >= 0.5:
+                small = small.filter(ImageFilter.GaussianBlur(soft / half))
+            if half > 1:
+                small = small.resize(mask.size, Image.Resampling.BILINEAR)
+            if alpha < 1:
+                small = small.point(_faded(max(0.0, alpha)))
+            mask = small
+        return mask
 
     def draw(self, image: Image.Image, x: float, top: int, t: float, fill: tuple[int, int, int],
              background: tuple[int, int, int]) -> None:
         """Draw at `x` with the cell's top at `top`."""
 
-        draw = ImageDraw.Draw(image)
-        baseline = top + self.ascent
-        column = 0
-        for ch, reel in zip(self.text, self.reels, strict=True):
-            if reel is None:
-                draw.text((x, baseline), ch, font=self.font, fill=fill, anchor="ls")
-                x += self.advance(ch)
-                continue
-            land = min(LAND_FIRST + LAND_STEP * column, LAND_LAST)
-            position = (len(reel) - 1) * _progress(t, ROLL_START, land, ROLL_EASE)
-            strip = self._strip(column, fill, background)
-            offset = round(position * self.cell)
-            window = strip.crop((0, offset, strip.width, offset + self.cell))
-            image.paste(window, (round(x), top))
-            x += self.digit_width
-            column += 1
+        faint = tuple(round(b + (f - b) * SCRAMBLE_INK)
+                      for f, b in zip(fill, background, strict=True))
+        for column, ch in enumerate(self.text):
+            width = self.advance(ch)
+            # Settled by the end: the finished picture is the plain characters.
+            shown = [(ch, REST, False)] if t >= SECONDS else self.layers(column, t)
+            for drawn, state, noise in shown:
+                # A symbol of another width sits in the middle of the place.
+                self._place(image, drawn, state, x + (width - self.advance(drawn)) / 2, top,
+                            faint if noise else fill)
+            x += width
 
 
 # --- the images -------------------------------------------------------------------
@@ -184,7 +302,7 @@ def amount_art(spec: Sequence[Any]) -> Drawing:
 
     _, prefix, value, background, ink, size = spec
     small = font(round(size * 0.375) * SCALE, True)
-    roller = Roller(str(value), int(size), True, f"a{prefix}{value}")
+    roller = Roller(str(value), int(size), True)
     prefix_width = small.getlength(str(prefix))
     width = round(prefix_width + roller.width + 2 * SCALE)
     height = roller.cell + 2 * SCALE
@@ -218,7 +336,7 @@ def row_art(spec: Sequence[Any]) -> Drawing:
 
     (_, value, tail, share, background, ink, muted, fill, track, width, size, bar, index,
      bold) = spec
-    roller = Roller(str(value), int(size), bool(bold), f"r{value}{tail}{index}")
+    roller = Roller(str(value), int(size), bool(bold))
     tail_font = font(max(1, int(size) - 2) * SCALE, False)
     tail_width = tail_font.getlength(str(tail))
     full = int(width) * SCALE
@@ -254,8 +372,7 @@ def weeks_art(spec: Sequence[Any]) -> Drawing:
     gap = 14 * SCALE
     count = max(1, len(columns))
     column_width = (full - gap * (count - 1)) / count
-    rollers = [Roller(str(value), 12, False, f"w{label}{value}{i}")
-               for i, (label, value, _) in enumerate(columns)]
+    rollers = [Roller(str(value), 12, False) for _, value, _ in columns]
     label_font = font(11 * SCALE, False)
     bg, fg, soft, under = _rgb(background), _rgb(ink), _rgb(muted), _rgb(track)
     label_height = 16 * SCALE
@@ -293,7 +410,7 @@ def stats_art(spec: Sequence[Any]) -> Drawing:
     full = int(width) * SCALE
     gap = 8 * SCALE
     column_width = (full - 2 * gap) / 3
-    rollers = [Roller(str(value), 15, True, f"s{value}{i}") for i, value in enumerate(values)]
+    rollers = [Roller(str(value), 15, True) for value in values]
     height = rollers[0].cell + 2 * SCALE
     bg, fg = _rgb(background), _rgb(ink)
 
@@ -311,31 +428,43 @@ KINDS: dict[str, Callable[[Sequence[Any]], Drawing]] = {
 }
 
 
-def frames(spec: Sequence[Any]) -> list[Image.Image]:
+def frames(spec: Sequence[Any], fps: int = FPS) -> list[Image.Image]:
     _, _, at = KINDS[str(spec[0])](spec)
-    return [at(k * FRAME_MS / 1000) for k in range(round(SECONDS * 1000 / FRAME_MS) + 1)]
+    count = round(SECONDS * fps)
+    return [at(SECONDS if k == count else k / fps) for k in range(count + 1)]
 
 
 def render(spec: Sequence[Any]) -> bytes:
     """The APNG for a spec: plays once, and its default image (what a client
-    that does not animate shows) is the finished picture."""
+    that does not animate shows) is the finished picture. 50 frames a second,
+    fewer for a drawing too large for LINE to play."""
 
-    drawn = frames(spec)
+    for fps in (FPS, *FEWER_FPS):
+        data = _apng(spec, fps)
+        if len(data) <= MAX_BYTES:
+            break
+    return data
+
+
+def _apng(spec: Sequence[Any], fps: int) -> bytes:
+    drawn = frames(spec, fps)
     final = drawn[-1]
-    palette = final.quantize(colors=48, method=Image.Quantize.MEDIANCUT)
+    palette = final.quantize(colors=COLOURS, method=Image.Quantize.MEDIANCUT)
 
     def flat(frame: Image.Image) -> Image.Image:
         return frame.quantize(palette=palette, dither=Image.Dither.NONE)
 
     kept = [flat(drawn[0])]
-    durations = [FRAME_MS]
-    for frame in drawn[1:]:
+    durations = [round(1000 / fps)]
+    for index, frame in enumerate(drawn[1:], start=1):
         converted = flat(frame)
+        # Whole milliseconds that still add up: 17, 16, 17 at 60 a second.
+        duration = round((index + 1) * 1000 / fps) - round(index * 1000 / fps)
         if converted.tobytes() == kept[-1].tobytes():
-            durations[-1] += FRAME_MS
+            durations[-1] += duration
         else:
             kept.append(converted)
-            durations.append(FRAME_MS)
+            durations.append(duration)
     output = io.BytesIO()
     flat(final).save(
         output, format="PNG", save_all=True, append_images=kept, default_image=True,
@@ -376,24 +505,42 @@ def art_dir(settings: Any) -> Path:
     return Path(settings.download_cache_dir).parent / "card-art"
 
 
+# One drawing of an image at a time: LINE asks while it is still being drawn
+# ahead, and a second drawing would only slow both (r174: up to about a second
+# on the Pi at 50 frames a second).
+_DRAWING: dict[str, threading.Lock] = {}
+_DRAWING_GUARD = threading.Lock()
+
+
 def cached(folder: Path, token: str, spec: Sequence[Any]) -> bytes:
     """The drawn image, from the Pi's copy when there is one."""
 
-    name = hashlib.sha256(token.encode()).hexdigest()[:40] + ".png"
+    name = hashlib.sha256(f"{ART_VERSION}:{token}".encode()).hexdigest()[:40] + ".png"
     path = folder / name
     try:
         return path.read_bytes()
     except OSError:
         pass
-    data = render(spec)
+    with _DRAWING_GUARD:
+        lock = _DRAWING.setdefault(name, threading.Lock())
     try:
-        folder.mkdir(parents=True, exist_ok=True)
-        partial = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
-        partial.write_bytes(data)
-        partial.replace(path)
-    except OSError:
-        pass
-    return data
+        with lock:
+            try:
+                return path.read_bytes()  # drawn while we waited
+            except OSError:
+                pass
+            data = render(spec)
+            try:
+                folder.mkdir(parents=True, exist_ok=True)
+                partial = path.with_name(f"{path.stem}.{uuid.uuid4().hex}.tmp")
+                partial.write_bytes(data)
+                partial.replace(path)
+            except OSError:
+                pass
+            return data
+    finally:
+        with _DRAWING_GUARD:
+            _DRAWING.pop(name, None)
 
 
 class ArtLinks:
@@ -410,7 +557,7 @@ class ArtLinks:
         width, height = size_of(spec)
         token = art_token(self.secret, spec)
         self.named.append((token, list(spec)))
-        return f"{self.base_url}/art/{token}", width, height
+        return f"{self.base_url}/art/{token}?v={ART_VERSION}", width, height
 
     def draw_ahead(self, folder: Path) -> None:
         """Draw every image named so far into the Pi's copies."""
@@ -422,5 +569,3 @@ class ArtLinks:
                 continue
 
 
-def spec_json(spec: Sequence[Any]) -> str:
-    return json.dumps(list(spec), ensure_ascii=False)

@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
+import socket
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -12,6 +15,65 @@ import httpx
 
 class WebContentError(RuntimeError):
     pass
+
+
+# r172: a link sent to Nota is fetched by the Pi itself when Firecrawl cannot
+# (Threads, Google Drive, or Firecrawl down). It must reach only the public
+# internet: a public page could redirect to the home network (the router,
+# Home Assistant at 192.168.0.10), and a public name could point at it. The
+# check used to look only at a literal address in the link itself.
+MAX_REDIRECTS = 5
+Resolve = Callable[[str], Awaitable[list[str]]]
+
+
+class InsideNetworkError(httpx.ConnectError):
+    """A host that is, or resolves to, an address that is not public."""
+
+
+async def _resolve(host: str) -> list[str]:
+    try:
+        return [str(ipaddress.ip_address(host))]
+    except ValueError:
+        pass
+    found = await asyncio.get_running_loop().getaddrinfo(
+        host, None, type=socket.SOCK_STREAM)
+    return list(dict.fromkeys(str(item[4][0]) for item in found))
+
+
+class PublicOnlyTransport(httpx.AsyncBaseTransport):
+    """Every request -- every redirect too, which httpx sends through here
+    -- has its host resolved, and each address must be public (not private,
+    loopback, link-local, reserved...). The connection then goes to the
+    address checked, so a name cannot point elsewhere between the check and
+    the connection; TLS still verifies the certificate for the name
+    (sni_hostname) and the Host header keeps it."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport | None = None,
+                 resolve: Resolve | None = None) -> None:
+        self._inner = inner or httpx.AsyncHTTPTransport()
+        self._resolve = resolve or _resolve
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        try:
+            addresses = await self._resolve(host)
+        except OSError as error:
+            raise httpx.ConnectError(f"找不到這個網址：{host}", request=request) from error
+        if not addresses or not all(ipaddress.ip_address(a).is_global for a in addresses):
+            raise InsideNetworkError("不支援內部網路網址", request=request)
+        # A new request: the one httpx keeps (its redirects are worked out
+        # from it) still names the host.
+        pinned = httpx.Request(
+            request.method,
+            request.url.copy_with(host=addresses[0]),
+            headers=request.headers,
+            stream=request.stream,
+            extensions={**request.extensions, "sni_hostname": host},
+        )
+        return await self._inner.handle_async_request(pinned)
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
 
 
 @dataclass(slots=True)
@@ -74,6 +136,7 @@ class FirecrawlService:
         api_key: str = "",
         api_url: str = "https://api.firecrawl.dev",
         client: httpx.AsyncClient | None = None,
+        direct_client: httpx.AsyncClient | None = None,
     ):
         self.api_key = api_key.strip()
         self.api_url = api_url.rstrip("/")
@@ -82,11 +145,24 @@ class FirecrawlService:
             limits=httpx.Limits(max_connections=4, max_keepalive_connections=2),
             follow_redirects=True,
         )
+        # r172: the Pi's own fetch of a page, public addresses only. A client
+        # given for tests serves both, as before.
+        self._owns_direct = direct_client is None and client is None
+        if self._owns_direct:
+            direct_client = httpx.AsyncClient(
+                transport=PublicOnlyTransport(),
+                timeout=httpx.Timeout(30.0, connect=10.0),
+                follow_redirects=True,
+                max_redirects=MAX_REDIRECTS,
+            )
+        self.direct_client = direct_client or self.client
         self._owns_client = client is None
 
     async def close(self) -> None:
         if self._owns_client:
             await self.client.aclose()
+        if self._owns_direct:
+            await self.direct_client.aclose()
 
     async def scrape(self, url: str) -> WebPageContent:
         normalized_url = self._validate_public_url(url)
@@ -179,7 +255,7 @@ class FirecrawlService:
             ]
         if is_threads and urlparse(normalized_url).path.startswith("/share/"):
             try:
-                await self.client.get(
+                await self.direct_client.get(
                     normalized_url,
                     headers={
                         "User-Agent": (
@@ -196,7 +272,7 @@ class FirecrawlService:
         last_error: WebContentError | None = None
         for user_agent in user_agents:
             try:
-                response = await self.client.get(
+                response = await self.direct_client.get(
                     normalized_url,
                     headers={
                         "User-Agent": user_agent,
@@ -209,6 +285,8 @@ class FirecrawlService:
                     response,
                     reject_threads_login=is_threads,
                 )
+            except InsideNetworkError as error:
+                raise WebContentError("不支援內部網路網址") from error
             except httpx.HTTPError as error:
                 last_error = WebContentError(f"無法直接讀取這個網址：{error}")
             except WebContentError as error:

@@ -29,11 +29,12 @@ _DAY_PARTS = (
 )
 
 # Ways of saying 「…」 that only ever mean it (the plain one too, so a
-# 「…」 in front of it is dropped the same way).
+# 「…」 in front of it is dropped the same way). r142: a 「…」 after it
+# stays with what follows -- 「…」 is about 「…」.
 CLEAR_REMINDER_RE = re.compile(
-    r"(?:記得|要記得)(?:叫|提醒|通知|敲|call|Call|CALL)我(?:一下下?|一聲)?(?:要|去)?"
-    r"|提醒(?:一下下?)?我(?:一下下?|一聲)?(?:要|去)?"
-    r"|(?:別|不要)讓我忘(?:記|了)(?:要|去)?"
+    r"(?:記得|要記得)(?:叫|提醒|通知|敲|call|Call|CALL)我(?:一下下?|一聲)?(?:要)?"
+    r"|提醒(?:一下下?)?我(?:一下下?|一聲)?(?:要)?"
+    r"|(?:別|不要)讓我忘(?:記|了)(?:要)?"
     # r132: 「…」「…」「…」.
     r"|(?:幫我)?設(?:定|一?個)?(?:一?個)?提醒(?:我)?"
 )
@@ -71,7 +72,7 @@ NEGATION_RE = re.compile(r"(?:不要|不用|不必|不需要|別|免|勿)\s*$")
 # Ways that also have other meanings (「…」); they count as
 # 「…」 only when the message also says when.
 SPOKEN_REMINDER_RE = re.compile(
-    r"(?:敲|戳|揪|喊|叫|call|Call|CALL|line|Line|LINE|賴)我(?:一下下?|一聲)?(?:要|去)?"
+    r"(?:敲|戳|揪|喊|叫|call|Call|CALL|line|Line|LINE|賴)我(?:一下下?|一聲)?(?:要)?"
 )
 # 「…」 with nothing after it is 「…」.
 WAKE_ME_RE = re.compile(r"(?:叫|鬧|吵)醒我(?:一下下?)?(?=[。！!～~]*$)")
@@ -156,7 +157,14 @@ _AM_PM_RE = re.compile(
     r"(?P<half>am|pm|a\.m\.|p\.m\.)(?![a-z])",
     re.IGNORECASE,
 )
-_HOUR_WORD = r"[0-9]{1,2}|十[一二]?|[一二兩三四五六七八九十]"
+# r142: the half said first -- 「…」「…」「…」. Only with a
+# clock after it, so 「…」「…」 stay air quality.
+_HALF_FIRST_RE = re.compile(
+    r"(?<![a-z])(?P<half>am|pm|a\.m\.|p\.m\.)\s*"
+    r"(?P<hour>1[0-2]|0?[1-9])(?:[:：](?P<minute>[0-5][0-9])(?![0-9])|\s*[點時])",
+    re.IGNORECASE,
+)
+_HOUR_WORD =r"[0-9]{1,2}|十[一二]?|[一二兩三四五六七八九十]"
 # 「…」 is 2:00; 「…」 and 「…」 are 23:00; 「…」 is 0:00.
 _NIGHT_RE = re.compile(rf"(?:半夜|深夜|午夜)\s*(?P<hour>{_HOUR_WORD})(?=\s*[點時:：])")
 _MIDNIGHT_RE = re.compile(r"午夜(?:12點|十二點)?")
@@ -239,8 +247,9 @@ def informal_times(text: str) -> str:
     def am_pm(match: re.Match[str]) -> str:
         hour = int(match.group("hour"))
         minute = f"{int(match.group('minute'))}分" if match.group("minute") else ""
-        if match.group("said"):
-            period = match.group("said").strip()
+        said = match.groupdict().get("said")
+        if said:
+            period = said.strip()
         elif match.group("half").lower().startswith("a"):
             period = "凌晨" if hour == 12 else "上午"
         else:
@@ -248,6 +257,7 @@ def informal_times(text: str) -> str:
         return f"{period}{hour}點{minute}"
 
     text = _AM_PM_RE.sub(am_pm, text)
+    text = _HALF_FIRST_RE.sub(am_pm, text)
 
     def night(match: re.Match[str]) -> str:
         hour = _hour(match.group("hour"))

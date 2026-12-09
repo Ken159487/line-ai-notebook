@@ -179,7 +179,7 @@ class LineClient:
         texts: list[str],
         *,
         mentions: list[dict[str, str]] | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
         messages: list[dict[str, Any]] = []
         for index, text in enumerate(text for text in texts if text.strip()):
             mention_message = (
@@ -191,7 +191,8 @@ class LineClient:
                 mention_message
                 or {"type": "text", "text": self._fit_text(text)}
             )
-        await self._reply_messages(reply_token, messages[:5])
+        # r173: what LINE answers holds the ids of what was sent (app/sent_messages.py).
+        return await self._reply_messages(reply_token, messages[:5])
 
     async def reply_image(
         self,
@@ -444,15 +445,15 @@ class LineClient:
         texts: list[str],
         *,
         retry_key: str | None = None,
-    ) -> None:
+    ) -> dict[str, Any]:
         messages = [
             {"type": "text", "text": self._fit_text(text)}
             for text in texts
             if text.strip()
         ][:5]
         if not messages:
-            return
-        await self._post(
+            return {}
+        return await self._post(
             "message/push",
             {"to": user_id, "messages": messages},
             retry_key=retry_key,

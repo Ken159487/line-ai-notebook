@@ -38,7 +38,9 @@ _CHINESE_DIGITS = {
     "八": 8,
     "九": 9,
 }
-_NUMBER = r"[0-9０-９一二兩三四五六七八九十百〇零]+"
+# r150: digits or Chinese numerals, never a mix -- 「…」 was read as the
+# hour 「…」 and raised KeyError; no reminder was set and nothing was said.
+_NUMBER = r"(?:[0-9０-９]+|[一二兩三四五六七八九十百〇零]+)"
 _RELATIVE_RE = re.compile(
     rf"(?P<number>{_NUMBER})\s*"
     r"(?P<unit>秒鐘?|分鐘?|分|小時|鐘頭|天)\s*(?:後|以後)"
@@ -64,9 +66,18 @@ _DATE_RE = re.compile(
     r"(?P<day>[0-9０-９]{1,2})\s*[日號]?"
 )
 # r124: 「…」「…」「…」 too; 「…」 is not a Monday.
+# r149: 「…」「…」 -- one weekend, its Saturday; Groq read
+# 「…」 as Saturday and this reader, without it, as tomorrow.
 _WEEKDAY_RE = re.compile(
-    r"(?P<next>(?:下個?){0,2})(?:這個?|本)?(?:週|周|星期|禮拜)"
-    r"(?P<weekday>[一二三四五六日天])(?![次遍回])"
+    r"(?P<next>(?:下個?){0,2})(?:這個?|本)?(?:(?:週|周|星期|禮拜)"
+    r"(?P<weekday>[一二三四五六日天])(?![次遍回])|(?P<weekend>週末|周末))"
+)
+# r150: 「…」 is Wednesday at ten -- the hour was read as 「…」 (no
+# hour; 「…」 as 20:00 on another day), with 「…」 left in what to do.
+# The weekday ends before a clock.
+_WEEKDAY_THEN_CLOCK_RE = re.compile(
+    r"((?:週|周|星期|禮拜)[一二三四五六日天])"
+    r"(?=(?:[0-9]{1,2}|十[一二]?|[一二兩三四五六七八九])\s*[點时時:：])"
 )
 _PERIOD_RE = re.compile(r"凌晨|早上|上午|中午|下午|傍晚|晚上|今晚")
 _DAY_WORD_RE = re.compile(r"大後天|今天|明天|後天|今晚")
@@ -176,6 +187,131 @@ def extract_temporal_fragments(text: str) -> TemporalFragments:
         clock_text=clock.group(0) if clock else contextual_clock,
         relative_text=relative.group(0) if relative else "",
     )
+
+
+_SCHEDULE_DAY_WORDS = (("大後天", 3), ("今天", 0), ("明天", 1), ("後天", 2))
+
+
+def schedule_day(text: str, now: datetime | None = None) -> tuple[date, str] | None:
+    """r156: the day a question about plans names, and how to say it:
+    今天／明天／後天, or any date the reminder reader knows (「…」「…」
+    「…」「…」「…」). None when it names no day."""
+
+    today = (now or datetime.now(TAIPEI)).astimezone(TAIPEI).date()
+    for word, offset in _SCHEDULE_DAY_WORDS:
+        if word in text:
+            return today + timedelta(days=offset), word
+    day, _ = _target_date(_normalize(text), today)  # 「…」 as 12月29日
+    if day is None:
+        return None
+    return day, f"{day.month}/{day.day}（{'一二三四五六日'[day.weekday()]}）"
+
+
+_WEEKDAY_SAID_RE = re.compile(r"(?:禮拜|星期|週|周)([一二三四五六日天])")
+
+
+def day_as_said(text: str, day: date, now: datetime | None = None) -> date:
+    """r179: the model says which day; the weekday in the words is arithmetic,
+    so it is checked. 「…」 (12/1) came back as 12/2, a Wednesday: then
+    the day the words name is meant. Which week stays the model's call."""
+
+    said = _WEEKDAY_SAID_RE.search(text)
+    if said is None or day.weekday() == "一二三四五六日".find(said[1].replace("天", "日")):
+        return day
+    named = schedule_day(text, now)
+    return named[0] if named is not None else day
+
+
+def time_left_half_read(text: str) -> bool:
+    """r150: a character or two caught between the day and the clock that is
+    neither -- 「…」 (live 2026-11-05) was set for 10:00
+    with 「…」 as what to do. The words of the time were not all
+    read, so the sentence is the model's to read, not the rules'."""
+
+    normalized = ADVANCE_RE.sub("", _normalize(text))
+    day = next(
+        (match for pattern in _DAY_PATTERNS for match in [pattern.search(normalized)] if match),
+        None,
+    )
+    clock = _TIME_RE.search(normalized)
+    if day is None or clock is None or clock.start() < day.end():
+        return False
+    between = _PERIOD_RE.sub("", normalized[day.end() : clock.start()])
+    return 0 < len(re.sub(r"[\s，,、的]", "", between)) <= 2
+
+
+def open_day_readings(
+    text: str,
+    *,
+    now: datetime | None = None,
+    timezone: ZoneInfo = TAIPEI,
+) -> list[tuple[str, str]]:
+    """r151: 「…」 names a day and an hour, not which half of
+    the day. With no day the nearest one ahead decides; on a named day both
+    are ahead and the earlier was taken, so it was set for 3 at night. The
+    words cannot say which, so the user picks: the time to show for each half
+    (「…」「…」) with the same sentence said that way
+    (「…」「…」). Empty when the words do say (a part of
+    the day, 「…」, 「…」), when the day is today, and when the rules
+    did not read the sentence whole. 「…」 on a named day is noon (r150)."""
+
+    local_now = (now or datetime.now(timezone)).astimezone(timezone)
+    base = colloquial_reminder(_normalize(text))
+    said = parse_reminder_command(base, now=local_now, timezone=timezone)
+    if (
+        said.action != "set"
+        or said.due_at is None
+        or said.error
+        or not said.ambiguous_period
+        or said.clock_hour is None
+        or not 1 <= said.clock_hour <= 11
+        or REPEAT_WORDS_RE.search(base)  # a series has its own questions
+    ):
+        return []
+    day, _ = _target_date(base, local_now.date())
+    if day is None:
+        return []
+    if day == local_now.date():
+        # r153: both halves of today are behind and the words name a next
+        # such day (「…」 on a Friday night): that day is the one meant,
+        # and it is open. With one half still ahead the nearest decides.
+        later = _named_again(base, day)
+        evening = datetime(
+            day.year,
+            day.month,
+            day.day,
+            said.clock_hour + 12,
+            said.clock_minute or 0,
+            tzinfo=timezone,
+        )
+        if later is not None and evening <= local_now:
+            day = later
+    if day <= local_now.date():
+        return []
+    # The clock the reminder was read from: 「…」 has an
+    # 「…」 before it that is no time.
+    clock = next(
+        (
+            match
+            for match in _TIME_RE.finditer(base)
+            if _parse_number(match.group("hour")) == said.clock_hour
+        ),
+        None,
+    )
+    if clock is None:
+        return []
+    halves: list[tuple[str, str]] = []
+    for period, hour in (("上午", said.clock_hour), ("下午", said.clock_hour + 12)):
+        moment = datetime(
+            day.year, day.month, day.day, hour, said.clock_minute or 0, tzinfo=timezone
+        )
+        halves.append(
+            (
+                format_due_at(moment, now=local_now, timezone=timezone),
+                f"{base[: clock.start()]}{period}{base[clock.start() :]}",
+            )
+        )
+    return halves
 
 
 def merge_temporal_slots(
@@ -330,13 +466,13 @@ def reschedule_on_its_day(
     normalized = colloquial_reminder(_normalize(text))
     if _RELATIVE_RE.search(normalized) or any(p.search(normalized) for p in _DAY_PATTERNS):
         return None
-    hour, minute, _ = _clock_details(normalized)
+    hour, minute, ambiguous = _clock_details(normalized)
     if hour is None or minute is None:
         return None
     period = _PERIOD_RE.search(normalized)
     if period:
         hours = [_adjust_hour(hour, period.group(0))]
-    elif 1 <= hour <= 11:
+    elif ambiguous and 1 <= hour <= 11:
         hours = [hour, hour + 12]
     elif hour == 12:
         hours = [0, 12]
@@ -668,12 +804,16 @@ def _parse_due_at(
     minute = 30 if time_match.group("half") else _parse_number(minute_text or "0")
     period_match = _PERIOD_RE.search(text)
     period = period_match.group(0) if period_match else ""
+    bare_twelve = False
     if period:
         hours = [_adjust_hour(raw_hour, period)]
+    elif _written_24_hour(time_match):
+        hours = [raw_hour]
     elif 1 <= raw_hour <= 11:
         hours = [raw_hour, raw_hour + 12]
     elif raw_hour == 12:
         hours = [0, 12]
+        bare_twelve = True
     else:
         hours = [raw_hour]
     hours = sorted(set(hours))
@@ -685,6 +825,10 @@ def _parse_due_at(
         return None, error
     explicit_day = named_date is not None
     target_date = named_date or local_now.date()
+    if period in {"晚上", "今晚"} and raw_hour == 12:
+        # r150: 「…」 is the midnight that evening ends in -- 0:00 of
+        # the day after. It was set for noon.
+        target_date += timedelta(days=1)
 
     candidates = [
         datetime(
@@ -698,10 +842,26 @@ def _parse_due_at(
         for hour in hours
     ]
     future = [candidate for candidate in candidates if candidate > local_now]
+    if bare_twelve:
+        # r150: 「…」「…」 is noon -- the earlier of the two
+        # was taken, so it was set for midnight, the start of that day (live
+        # 2026-11-04; the user moved it to noon by hand). Both are ahead only
+        # on a named day; with none the nearest still decides (「…」 said
+        # at 23:00 is midnight).
+        future = [candidate for candidate in future if candidate.hour == 12] or future
     if future:
         return min(future).astimezone(UTC), ""
     if explicit_day:
-        return None, "這個提醒時間已經過了，請告訴我新的時間。"
+        later = _named_again(text, named_date)
+        if later is None:
+            return None, PAST_TIME
+        # r153: 「…」 said on a Friday after seven is
+        # next Friday's -- it was taken for today, found past, and the time
+        # was asked again (「…」).
+        moved = [candidate + (later - named_date) for candidate in candidates]
+        if bare_twelve:
+            moved = [candidate for candidate in moved if candidate.hour == 12] or moved
+        return min(moved).astimezone(UTC), ""
     tomorrow = target_date + timedelta(days=1)
     candidates = [
         datetime(
@@ -718,6 +878,33 @@ def _parse_due_at(
 
 
 _DAY_PATTERNS = (_DATE_RE, _DAY_WORD_RE, _WEEKDAY_RE, _MONTH_DAY_RE, _MONTH_PART_RE)
+PAST_TIME = "這個提醒時間已經過了，請告訴我新的時間。"
+
+
+def _named_again(text: str, named: date) -> date | None:
+    """r153: the next day the same words name, once the time on ``named``
+    has passed: a weekday said on its own (「…」「…」) is next week's,
+    a day of the month on its own (「…」) next month's -- as 「…」 said on
+    the 20th already is. None for words that mean that one day: 「…」, a
+    date (「…」), 「…」「…」「…」."""
+
+    if _DATE_RE.search(text) or _DAY_WORD_RE.search(text):
+        return None
+    weekday = _WEEKDAY_RE.search(text)
+    if weekday:
+        if weekday.group("weekday") and not re.search(r"這|本", weekday.group(0)):
+            return named + timedelta(days=7)
+        return None
+    month_day = _MONTH_DAY_RE.search(text)
+    if month_day and not month_day.group("which"):
+        year, month = _months_later(named, 1)
+        try:
+            return date(year, month, named.day)
+        except ValueError:  # 「…」 has no next month's
+            return None
+    return None
+
+
 _NO_SUCH_DATE = "這個日期不存在，請重新告訴我提醒日期。"
 
 
@@ -755,7 +942,8 @@ def _target_date(text: str, today: date) -> tuple[date | None, str]:
         return today + timedelta(days=_DAY_OFFSETS[day_match.group(0)]), ""
     weekday_match = _WEEKDAY_RE.search(text)
     if weekday_match:
-        target_weekday = "一二三四五六日".index(weekday_match.group("weekday").replace("天", "日"))
+        named = weekday_match.group("weekday") or "六"  # a weekend is its Saturday
+        target_weekday = "一二三四五六日".index(named.replace("天", "日"))
         weeks = weekday_match.group("next").count("下")
         if weeks:
             # 「…」 is the Wednesday of next week (weeks start on Monday),
@@ -780,7 +968,13 @@ def _target_date(text: str, today: date) -> tuple[date | None, str]:
         try:
             target = date(year, month, day)
         except ValueError:
-            return None, _NO_SUCH_DATE
+            if pattern is not _MONTH_DAY_RE or which:
+                return None, _NO_SUCH_DATE
+            # r153: 「…」 said in a month of 30 days is the 31st of the
+            # next one -- it was answered 「…」. (No two months
+            # in a row lack the same day, so the next one has it.)
+            year, month = _months_later(date(year, month, 1), 1)
+            target = date(year, month, day)
         if target < today and not which:
             # 「…」 said on the 20th is next month's; 「…」 said in
             # December after the 15th is next year's.
@@ -799,6 +993,9 @@ def _target_date(text: str, today: date) -> tuple[date | None, str]:
 
 
 def _adjust_hour(hour: int, period: str) -> int:
+    if period in {"晚上", "今晚"} and hour == 12:
+        # r150: 「…」 is midnight, not noon (_parse_due_at moves the day).
+        return 0
     if period in {"下午", "傍晚", "晚上", "今晚"} and hour < 12:
         return hour + 12
     if period in {"凌晨", "早上", "上午"} and hour == 12:
@@ -860,8 +1057,19 @@ def _clock_details(text: str) -> tuple[int | None, int | None, bool]:
     hour = _parse_number(time_match.group("hour"))
     minute_text = time_match.group("minute") or time_match.group("minute_words")
     minute = 30 if time_match.group("half") else _parse_number(minute_text or "0")
-    ambiguous = _PERIOD_RE.search(text) is None and 1 <= hour <= 12
+    ambiguous = (
+        _PERIOD_RE.search(text) is None and 1 <= hour <= 12 and not _written_24_hour(time_match)
+    )
     return hour, minute, ambiguous
+
+
+def _written_24_hour(time_match: re.Match[str]) -> bool:
+    """r147: 「…」「…」 -- two digits with a leading zero are a
+    24-hour clock, the morning; 「…」 was set for 18:00."""
+
+    return bool(time_match.group("separator")) and re.fullmatch(
+        r"0\d", time_match.group("hour")
+    ) is not None
 
 
 def _is_time_correction(text: str) -> bool:
@@ -935,7 +1143,7 @@ def _clean_content(text: str, *, action: ReminderAction) -> str:
         for term in _RESCHEDULE_TERMS:
             cleaned = cleaned.replace(term, " ")
     cleaned = re.sub(
-        r"(?:請)?(?:幫我)?(?:提醒|通知|叫醒|叫|敲|喊)我(?:要|去|記得)?",
+        r"(?:請)?(?:幫我)?(?:提醒|通知|叫醒|叫|敲|喊)我(?:要|記得)?",
         " ",
         cleaned,
     )
@@ -952,7 +1160,8 @@ def _clean_content(text: str, *, action: ReminderAction) -> str:
 def _normalize(text: str) -> str:
     # r124: the informal dates and clocks (「…」, 「…」, 「…」, 「…
     # 」) are read as the plain ones on every parsing path.
-    return informal_times(re.sub(r"\s+", " ", text.translate(_FULLWIDTH_DIGITS)).strip())
+    plain = informal_times(re.sub(r"\s+", " ", text.translate(_FULLWIDTH_DIGITS)).strip())
+    return _WEEKDAY_THEN_CLOCK_RE.sub(r"\1 ", plain)
 
 
 def _contextual_clock_text(text: str) -> str:

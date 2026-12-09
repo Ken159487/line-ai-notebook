@@ -164,5 +164,30 @@ def has_explicit_reminder_intent(
     return False
 
 
-def has_time_evidence(text: str) -> bool:
-    return bool(_TIME_RE.search(normalize_intent_text(text)))
+# r145: asking to have something handed over (「…」「…
+# 」), or naming only the kind of thing kept (「…」「…」「…
+# 」) with nothing new in it -- no link, no number or code, no 「…」 to keep.
+_HAND_OVER_RE = re.compile(r"(?:傳|寄|發|丟|拿|轉|送)(?:一下)?(?:個|給)我(?:看)?|給我看")
+_KEPT_KIND_RE = re.compile(
+    r"(?:連結|網址|網站|網頁|照片|相片|圖片|截圖|圖檔|檔案|文件|附件|資料|編號|號碼|密碼|地址|帳號"
+    r"|電話)[?？]?$"
+)
+# r179: 「…」 says itself it is kept already.
+_SAID_KEPT_RE = re.compile(r"我(?:之前|以前|上次|剛剛|剛才|有)*(?:記|存)(?:過|下來)?的")
+_NEW_VALUE_RE = re.compile(r"https?://|[0-9０-９]{3,}|[A-Za-z0-9]{6,}|是|為")
+
+
+def asks_to_hand_over(text: str) -> bool:
+    return bool(_HAND_OVER_RE.search(re.sub(r"\s+", "", text)))
+
+
+def asks_for_kept_thing(text: str) -> bool:
+    """「…」「…」「…」: a request for something saved,
+    not something new to save."""
+
+    compact = re.sub(r"\s+", "", text)
+    if asks_to_hand_over(compact):
+        return True
+    named = _KEPT_KIND_RE.search(compact) or _SAID_KEPT_RE.search(compact)
+    return (len(compact) <= 20 and bool(named)
+            and not _NEW_VALUE_RE.search(compact))

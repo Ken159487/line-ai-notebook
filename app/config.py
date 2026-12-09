@@ -54,10 +54,23 @@ class Settings(BaseSettings):
     # at $0.75/$3.75 per million tokens in 2026, $1.50/$7.50 from 2027) so
     # the estimate runs high and the cap bites early.
     understanding_mode: Literal["off", "decide"] = "decide"
+    # r148: "cloud_first" -- the model reads every message but the few the
+    # rules are sure of (an answer to Nota's own question, a number, a link,
+    # a sum), and the rules take what it cannot read. "rules_first" is r138:
+    # the rules first, the model for what none of them takes.
+    routing_mode: Literal["rules_first", "cloud_first"] = "rules_first"
+    # r173: the reader may look things up before it answers (app/lookups.py).
+    # Off until a live round with the real model shows it reads the usual
+    # messages as before (the user, 11/29: the fixes go out tonight, this
+    # after the round). LOOKUPS=true in .env turns it on.
+    lookups: bool = False
     # Groq's free gpt-oss-120b until the user tops up Gemini (「…
     # 」, 2026-10-18); its prices count as 0 -- only the daily cap applies.
     understanding_provider: Literal["groq", "gemini"] = "groq"
     groq_understanding_model: str = "openai/gpt-oss-120b"
+    # r160: reads the message when the model above is busy (429) or fails --
+    # its own per-minute limit, same free tier. "" turns it off.
+    groq_understanding_fallback_model: str = "openai/gpt-oss-20b"
     gemini_daily_call_cap: int = Field(default=100, ge=0, le=5000)
     gemini_monthly_budget_usd: float = Field(default=2.0, ge=0, le=100)
     gemini_input_usd_per_mtok: float = Field(default=2.0, gt=0)
@@ -150,7 +163,8 @@ class Settings(BaseSettings):
     slow_response_notice_seconds: float = Field(default=53.0, ge=0.01, le=55)
     reminder_poll_seconds: float = Field(default=1.0, ge=0.2, le=60)
     max_reminder_attempts: int = Field(default=2, ge=1, le=10)
-    group_context_ttl_seconds: int = Field(default=7 * 24 * 60 * 60, ge=600)
+    # r165: group_context_ttl_seconds (7 days) is gone -- nothing read it; a group's
+    # cached messages expire after group_handoff_ttl_seconds.
     group_handoff_ttl_seconds: int = Field(default=10 * 60, ge=60, le=86_400)
     group_context_max_bytes: int = Field(default=1024 * 1024 * 1024, ge=1)
     # "Recent conversation" fed to the model as context for the message it is

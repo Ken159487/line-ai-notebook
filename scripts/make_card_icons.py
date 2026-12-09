@@ -6,18 +6,18 @@ PNG: drawn four times larger than the output and scaled down for smooth
 edges, on a transparent background so the card's own tile colour shows
 through.
 
-    <name>.png             white glyph, for the card's translucent icon tile
-    <name>-light.png       white glyph as well (older names)
-    <name>-muted.png       white at 72%, for small hints on any card colour
-    <name>-alert.png       soft red, for the red-washed trash tile (刪除)
-    <name>-anim.png        the tile glyph as an APNG that plays its motion once
-    <name>-light-anim.png  the same in white (the outlined 查不到 tile)
+    <name>.png             light glyph, on the card's deep icon circle
+    <name>-light.png       the same (older names)
+    <name>-muted.png       grey, for the small hints and chevrons
+    <name>-alert.png       soft red, for the delete cards' red circle
+    <name>-anim.png        the glyph as an APNG that plays its motion once
+    <name>-light-anim.png  the same (the outlined 查不到 circle)
     <name>-alert-anim.png  the trash glyph's motion in soft red
-    <name>-ink.png         dark ink, for the gold 記帳 card (r136)
-    <name>-ink-anim.png    the 記帳 glyphs' motion in dark ink
+    <name>-ink.png         light as well, the 記帳 glyphs (r136's names)
+    <name>-ink-anim.png    the 記帳 glyphs' motion
 
-r125: the cards' look v4 (deep jewel colours) puts every tile glyph in white
-on a translucent tile, so one glyph serves every card colour.
+r174: line icons on a carbon card (the Apple design system's dark surfaces).
+The names did not change; ICON_VERSION did.
 
 Each animation is the canvas's CSS motion frame by frame (0.35 s rest, then
 about a second of movement) and ends on the finished glyph. The APNG's
@@ -38,21 +38,22 @@ from pathlib import Path
 from PIL import Image, ImageChops, ImageDraw
 
 # (red, green, blue, opacity) of each variant.
+FROST = (0xF5, 0xF5, 0xF7, 1.0)
 COLOURS = {
-    "": (0xFF, 0xFF, 0xFF, 1.0),
-    "-light": (0xFF, 0xFF, 0xFF, 1.0),
-    "-muted": (0xFF, 0xFF, 0xFF, 0.72),
+    "": FROST,
+    "-light": FROST,
+    "-muted": (0xA1, 0xA1, 0xA6, 1.0),
 }
 # Variants only some glyphs have.
-EXTRA_COLOURS = {"trash": {"-alert": (0xFF, 0x9A, 0x9E, 1.0)}}
-# r136: the 記帳 glyphs are drawn only in the gold card's dark ink.
-INK = (0x1C, 0x1A, 0x14, 1.0)
+EXTRA_COLOURS = {"trash": {"-alert": (0xFF, 0x8A, 0x8F, 1.0)}}
+# r136: the 記帳 glyphs are drawn only as -ink.
+INK = FROST
 LEDGER_ICONS = ("receipt", "wallet", "scan", "gauge", "pie", "list", "tag", "book")
 ONLY_COLOURS = {name: {"-ink": INK} for name in LEDGER_ICONS}
 VIEWBOX = 24
 OUTPUT_SIZE = 96
 SUPERSAMPLE = 4
-STROKE_WIDTH = 2.2
+STROKE_WIDTH = 1.8  # the system's 1-2px line icons
 FRAME_MS = 40
 
 ICONS: dict[str, list[str]] = {

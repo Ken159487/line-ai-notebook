@@ -27,13 +27,24 @@ from app.models import (
     UnavailableAnswer,
 )
 from app.prompts import (
+    TEXT_SEARCH_CHARS,
     conversation_answer_prompt,
     dialogue_prompt,
     grounded_answer_prompt,
+    note_limits,
     retrieval_assessment_prompt,
     rewrite_search_prompt,
     unavailable_prompt,
 )
+
+# r168: the room for a note's analysis (app/prompts.note_limits says how long
+# it may be) and for reading a command -- 800 was once too little (11/27).
+NOTE_TOKENS = 1_400
+COMMAND_TOKENS = 1_400
+# r168: Cloudflare's model sometimes repeats one word until its room is gone
+# (11/29, an image: 「…」 to the 1,400th token), and the answer
+# is cut off unfinished. A word said four or more times in a row is said once.
+_REPEATS_RE = re.compile(r"(\S{1,12})(?:\s+\1){3,}")
 
 LOGGER = logging.getLogger(__name__)
 ModelT = TypeVar("ModelT", bound=BaseModel)
@@ -112,7 +123,7 @@ class CloudflareService:
         context: str = "",
     ) -> AssistantCommand:
         prompt = dialogue_prompt(content, context)
-        return await self._structured(prompt, AssistantCommand, max_tokens=800)
+        return await self._structured(prompt, AssistantCommand, max_tokens=COMMAND_TOKENS)
 
     async def understand_confirmation(
         self,
@@ -135,11 +146,10 @@ class CloudflareService:
             "請整理這份私人記事。只根據內容，不得捏造。摘要使用繁體中文，"
             "搜尋文字要包含人名、地點、日期、物件、顏色、品牌、金額、行動、"
             "同義詞與常見口語說法，讓使用者日後只記得模糊描述也能找到。\n"
-            "summary 限制 120 字，tags 最多 8 個，searchable_text 限制 1200 字，"
-            "務必回傳完整 JSON，不要重複整份原文。\n"
+            f"{note_limits(TEXT_SEARCH_CHARS)}\n"
             f"標題：{title or '無'}\n\n內容：\n{content[:80_000]}"
         )
-        return await self._structured(prompt, NoteAnalysis, max_tokens=1400)
+        return await self._structured(prompt, NoteAnalysis, max_tokens=NOTE_TOKENS)
 
     async def analyze_media(
         self,
@@ -181,8 +191,11 @@ class CloudflareService:
 
         summary_prompt = (
             "將以下視覺描述整理成可供私人記事搜尋的結構化資料。summary 使用"
-            "180 字內繁體中文；tags 加入物件、場景、活動與常見口語同義詞；"
-            "searchable_text 保留完整視覺細節、OCR、同義詞與媒體類型『圖片 照片 影像』。"
+            "繁體中文；tags 加入物件、場景、活動與常見口語同義詞；"
+            # r168: no 「…」 here -- the words are added
+            # below, and asking for them set the model repeating 「…」.
+            "searchable_text 保留視覺細節、OCR 與同義詞。"
+            f"{note_limits(TEXT_SEARCH_CHARS)}"
             "只根據原始描述，不得捏造。\n\n"
             f"圖片描述：\n{vision_text[:20_000]}"
         )
@@ -191,7 +204,7 @@ class CloudflareService:
         analysis = await self._structured(
             summary_prompt,
             NoteAnalysis,
-            max_tokens=1200,
+            max_tokens=NOTE_TOKENS,
         )
         analysis.searchable_text = "\n".join(
             part
@@ -344,6 +357,14 @@ class CloudflareService:
                     return result_type.model_validate_json(repaired)
                 except Exception:
                     pass
+            # r168: a note's analysis cut off keeps what was written. Only a
+            # note's: a command cut off may have lost what it was about.
+            closed = self._close_cut_answer(cleaned) if result_type is NoteAnalysis else None
+            if closed is not None:
+                try:
+                    return result_type.model_validate_json(closed)
+                except Exception:
+                    pass
             if image:
                 repair_prompt = (
                     f"{prompt}\n\n圖片模型已產生以下原始描述：\n"
@@ -359,6 +380,22 @@ class CloudflareService:
             raise CloudflareAIError("Cloudflare AI 回傳格式不正確") from error
 
     @staticmethod
+    def _close_cut_answer(content: str) -> str | None:
+        """An answer cut off by its room (r168): its repeats said once, the
+        open text, list and object closed. None when no ending makes it whole
+        JSON (cut inside an escape, or before its first field)."""
+
+        content = _REPEATS_RE.sub(r"\1", content).rstrip().rstrip(",")
+        for ending in ('"}', '"]}', "]}", "}"):
+            candidate = content + ending
+            try:
+                if isinstance(json.loads(candidate), dict):
+                    return candidate
+            except ValueError:
+                continue
+        return None
+
+    @staticmethod
     def _repair_missing_json_brace(content: str) -> str:
         stripped = content.rstrip()
         if (
@@ -367,28 +404,6 @@ class CloudflareService:
         ):
             return stripped + "}"
         return content
-
-    async def _complete(self, prompt: str, *, max_tokens: int) -> str:
-        result = await self._run(
-            self.model,
-            {
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": (
-                            "遵守使用者的格式與長度要求，使用繁體中文簡潔回答。"
-                        ),
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                "max_tokens": max_tokens,
-                "temperature": 0.1,
-            },
-        )
-        response = result.get("response")
-        if not isinstance(response, str) or not response.strip():
-            raise CloudflareAIError("Cloudflare AI 沒有回傳文字")
-        return _JSON_FENCE_RE.sub("", response.strip()).strip()
 
     async def _embed(self, text: str) -> list[float]:
         result = await self._run(self.embedding_model, {"text": [text]})

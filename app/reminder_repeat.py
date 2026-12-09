@@ -22,6 +22,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from app.colloquial import informal_times
 from app.reminders import (
     _DAY_OFFSETS,
     _DAY_PATTERNS,
@@ -29,6 +30,7 @@ from app.reminders import (
     _RELATIVE_RE,
     _REMINDER_TERMS,
     _RESCHEDULE_TERMS,
+    _TIME_RE,
     TAIPEI,
     _adjust_hour,
     _clock_details,
@@ -179,6 +181,10 @@ class RepeatRequest:
     draft: RepeatRule | None = None  # the days, before a time is known (r116)
     period: str = ""  # 「…」 said without a clock
     after: datetime | None = None  # the series starts after this
+    # r140: 「…」 names no day; what it did say
+    # (week or month, the clock) is kept while Nota asks which day.
+    every: str = ""
+    clock: tuple[int, int] | None = None
 
 
 def period_of(text: str) -> str:
@@ -189,8 +195,13 @@ def period_of(text: str) -> str:
 def clock_of(text: str, period_hint: str = "") -> tuple[int, int] | None:
     """「…」「…」 as (hour, minute). A period said earlier
     (「…」, then 「…」) applies when this text names none;
-    a clock without any period is taken as written (「…」 is 8:00)."""
+    a clock without any period is taken as written (「…」 is 8:00).
+    r142: informal clocks first -- 「…」「…」「…」 -- as the
+    one-off parser reads them (「…」 was 9 in the morning).
+    r148: the weekday is not part of the hour -- 「…」 was 17:00
+    where the model's reading of a repeat took its clock from the words."""
 
+    text = _WEEKDAY_WORDS_RE.sub(" ", informal_times(text))
     hour, minute, _ = _clock_details(text)
     if hour is None:
         return None
@@ -204,11 +215,34 @@ def clock_of(text: str, period_hint: str = "") -> tuple[int, int] | None:
     return hour, minute
 
 
+def clock_is_open(text: str) -> bool:
+    """r149: the words name an hour but not the part of the day (「…」,
+    not 「…」「…」「…」), so a morning and an evening reading of
+    it can both be right."""
+
+    hour, _, ambiguous = _clock_details(_WEEKDAY_WORDS_RE.sub(" ", informal_times(text)))
+    return hour is not None and ambiguous
+
+
+def without_clock(text: str) -> str:
+    """r149: 「…」 as 「…」 -- a model may put the clock in
+    its repeat words, and Nota adds the clock itself (it became 9:09)."""
+
+    return _PERIOD_RE.sub("", _TIME_RE.sub("", informal_times(text))).strip()
+
+
 _WEEK = r"(?:週|周|星期|禮拜)"
 _DAY_CHARS = "一二三四五六日天"
+# r148: 「…」「…」「…」 -- days, taken out before the
+# clock is read. Days run together only with a mark between them: in
+# 「…」 the 三 is the hour.
+_WEEKDAY_WORDS_RE = re.compile(
+    rf"{_WEEK}[{_DAY_CHARS}](?:(?:[、,，和跟及與]|到|至|~|～|-){_WEEK}?[{_DAY_CHARS}])*"
+)
 _KINDS = (
     ("weekdays", re.compile(rf"(?:每個?)?(?:平日|工作日)|每?{_WEEK}一(?:到|至|~|～|-){_WEEK}?五")),
-    ("weekend", re.compile(r"(?:每個?)?(?:週末|周末)")),
+    # r149: not 「…」「…」 -- one weekend (reminders._WEEKDAY_RE).
+    ("weekend", re.compile(r"(?<![這下上本個])(?:每個?)?(?:週末|周末)")),
     ("week", re.compile(
         rf"每個?{_WEEK}(?P<days>[{_DAY_CHARS}](?:[、,，和跟及與]?{_WEEK}?[{_DAY_CHARS}])*)"
     )),
@@ -291,10 +325,19 @@ def parse_repeat_reminder(text: str, now: datetime | None = None) -> RepeatReque
         ),
         None,
     )
+    local_now = (now or datetime.now(TAIPEI)).astimezone(TAIPEI)
     if found is None:
         loose = _LOOSE_RE.search(compact)
         if loose is not None and placed(loose):
-            return RepeatRequest(None, "", None, "day", loose.group(0))
+            # r140: keep what it did say -- the clock and what to remind.
+            rest = _FILLER_RE.sub("", compact[: loose.start()] + compact[loose.end():])
+            command = parse_reminder_command(rest, now=local_now)
+            content = (command.content if command.action == "set" else "").strip()
+            content = re.sub(r"^(?:都|也|要|記得)+", "", content).strip()
+            return RepeatRequest(
+                None, content, None, "day", loose.group(0), period=period_of(rest),
+                every="month" if "月" in loose.group(0) else "week", clock=clock_of(rest),
+            )
         return None
     kind, match = found
     every, month_day, days = _rule_days(kind, match)
@@ -303,7 +346,6 @@ def parse_repeat_reminder(text: str, now: datetime | None = None) -> RepeatReque
     rest = compact[: match.start()] + ("晚上" if match.group(0) == "每晚" else "") + compact[
         match.end():
     ]
-    local_now = (now or datetime.now(TAIPEI)).astimezone(TAIPEI)
     after = local_now
     start = _START_RE.search(rest)
     if start is not None:
@@ -333,3 +375,31 @@ def parse_repeat_reminder(text: str, now: datetime | None = None) -> RepeatReque
     missing = "" if content else "content"
     first_due = rule.next_after(after)
     return RepeatRequest(rule, content, first_due, missing, days_label, draft, "", after)
+
+
+_ANSWER_TAIL_RE = re.compile(
+    r"(?:的)?(?:(?:早上|上午|中午|下午|晚上|傍晚|凌晨|半夜|早|晚)"
+    r"|[0-9０-９一二兩三四五六七八九十]+(?:點|:|：)).*|(?:都|也)?(?:好|可以|吧)?"
+)
+
+
+def days_answer(text: str) -> tuple[str, int, tuple[int, ...]] | None:
+    """r140: the days said in answer to 「…」 or 「…」 --
+    「…」「…」「…」「…」「…」「…」「…」 -- as
+    (every, month day, weekdays), read from the start of the answer; None
+    when it names none."""
+
+    compact = re.sub(r"\s+", "", _normalize(text))
+    compact = re.sub(r"^(?:那就|那|就|嗯|恩|喔|改成|是)+", "", compact)
+    compact = re.sub(r"[。.!！~～]+$", "", compact)
+    for candidate in (compact, f"每{compact}", f"每週{compact}", f"每月{compact}"):
+        for kind, pattern in _KINDS:
+            match = pattern.match(candidate)
+            # After the days only a time may follow: 「…」 is not Monday.
+            if match is None or not _ANSWER_TAIL_RE.fullmatch(candidate[match.end():]):
+                continue
+            every, month_day, days = _rule_days(kind, match)
+            if every == "month" and not 1 <= month_day <= 31:
+                return None
+            return every, month_day, days
+    return None

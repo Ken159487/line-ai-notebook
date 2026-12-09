@@ -122,7 +122,8 @@ def reminder_delivery_text(content: str) -> str:
 def normalize_reminder_content(content: str) -> str:
     normalized = re.sub(r"\s+", " ", content).strip(" ，,。；;：:！？!?")
     normalized = re.sub(
-        r"^(?:請|麻煩|幫我|請幫我)?\s*(?:提醒|通知|叫)我(?:要|去|記得)?\s*",
+        # r142: 「…」 stays -- 「…」 is 「…」, not 「…」.
+        r"^(?:請|麻煩|幫我|請幫我)?\s*(?:提醒|通知|叫)我(?:要|記得)?\s*",
         "",
         normalized,
     )
@@ -131,21 +132,35 @@ def normalize_reminder_content(content: str) -> str:
 
 
 _RESPONSE_URL_RE = re.compile(r"https?://\S+")
+# r165: only a clock is written with a dot (「…」「…」): an hour, then two
+# digits of minutes, with no digit, money sign or unit around it. Every 「…
+# 」 had become a time -- 「…」「…」「…」「…」.
+_CLOCK_DOT_RE = re.compile(
+    r"(?<![\d$.,:])([01]?\d|2[0-3])[.．]([0-5]\d)"
+    r"(?![\d.%:]|\s*(?:萬|元|塊|倍|折|公|吋|美|%|kg|km|cm|mm|ml|g\b|m\b))"
+)
 
 
-def validate_user_response(text: str) -> str:
+def validate_user_response(text: str, *, clocks: bool = True) -> str:
+    """The reply as it is sent. ``clocks=False`` (r177) for words the reading
+    model or the program wrote: their 「…」「…」 are
+    decimals, checked against what was found, and the model writes a time as
+    10:30 -- the dot rule below became 「…」 on 11/30."""
+
     normalized = re.sub(r"[ \t]+", " ", text).strip()
     for term in _INTERNAL_RESPONSE_TERMS:
         normalized = normalized.replace(term, "")
+    if not clocks:
+        return normalized.strip() or "目前無法產生合適的回答。"
     # 「…」 means 1:36 in a reply, but never inside a link (r100: links
     # are shown verbatim in save and reminder confirmations).
     pieces: list[str] = []
     last = 0
     for match in _RESPONSE_URL_RE.finditer(normalized):
-        pieces.append(re.sub(r"(?<=\d)[.．](?=\d)", ":", normalized[last : match.start()]))
+        pieces.append(_CLOCK_DOT_RE.sub(r"\1:\2", normalized[last : match.start()]))
         pieces.append(match.group(0))
         last = match.end()
-    pieces.append(re.sub(r"(?<=\d)[.．](?=\d)", ":", normalized[last:]))
+    pieces.append(_CLOCK_DOT_RE.sub(r"\1:\2", normalized[last:]))
     normalized = "".join(pieces)
     return normalized.strip() or "目前無法產生合適的回答。"
 

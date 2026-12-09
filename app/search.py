@@ -135,6 +135,29 @@ def normalize_exact_text(value: str) -> str:
     return re.sub(r"[^0-9A-Za-z\u3400-\u9fff]+", "", value).casefold()
 
 
+def content_words(text: str) -> str:
+    """What a request is about, without its routing words (傳、給我、照片、的):
+    「…」 is 「…」, 「…」 is 「…」."""
+
+    cleaned = str(text or "").casefold()
+    for term in sorted(_FUZZY_NOISE_TERMS, key=len, reverse=True):
+        cleaned = cleaned.replace(term.casefold(), " ")
+    return normalize_exact_text(cleaned)
+
+
+# r173: a learned phrase stands for the whole request, not a piece of it --
+# 「…」 (learned wrongly on 9/30) put 某單位's application number
+# first for 「…」 (11/29).
+LEARNED_COVER = 0.75
+
+
+def learned_phrase_covers(key: str, request: str) -> bool:
+    phrase, asked = content_words(key), content_words(request)
+    if not phrase or not asked or phrase not in asked:
+        return False
+    return len(phrase) / len(asked) >= LEARNED_COVER
+
+
 def extract_required_phrases(request: str) -> list[str]:
     cleaned = request
     for phrase in sorted(_SEARCH_BOILERPLATE, key=len, reverse=True):
@@ -590,7 +613,8 @@ class SearchService:
             note_id for note_id, (score, _) in exact_best.items() if score > 0
         }
         candidate_note_ids = (
-            set(lexical_rank) | set(fuzzy_best) | set(semantic_rank) | set(sparse_rank) | exact_note_ids
+            set(lexical_rank) | set(fuzzy_best) | set(semantic_rank) | set(sparse_rank)
+            | exact_note_ids
         )
         for note_id in candidate_note_ids:
             note = note_rows.get(note_id)

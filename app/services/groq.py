@@ -4,6 +4,7 @@ import asyncio
 import base64
 import io
 import json
+import logging
 import re
 from pathlib import Path
 from typing import TypeVar
@@ -16,6 +17,7 @@ from app.models import (
     AssistantCommand,
     ConfirmationUnderstanding,
     ConversationAnswer,
+    ConversationSummary,
     NoteAnalysis,
     RetrievalAssessment,
     SearchAnswer,
@@ -23,27 +25,116 @@ from app.models import (
     UnavailableAnswer,
 )
 from app.prompts import (
+    IMAGE_SEARCH_CHARS,
+    NOTE_SUMMARY_CHARS,
+    NOTE_TAGS,
+    TEXT_SEARCH_CHARS,
     conversation_answer_prompt,
+    conversation_summary_prompt,
     dialogue_prompt,
     grounded_answer_prompt,
+    note_limits,
     retrieval_assessment_prompt,
     unavailable_prompt,
 )
 from app.understanding import MAX_OUTPUT_TOKENS, Reading, Understanding
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
+LOGGER = logging.getLogger(__name__)
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 # Defense in depth: "reasoning_format": "hidden" in the request already
 # asks Groq to omit this, but strip it anyway if a future model/config
 # change reintroduces the trace, rather than failing to parse at all.
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
+# r154: what of a note analyze_text reads. The free tier takes 8,000 tokens
+# a minute, answer included, so a request of 80,000 characters was refused
+# (413, 「…」) and the summary waited 11-15 s on Cloudflare;
+# the note's full extracted text is still what search indexes.
+SUMMARY_INPUT_CHARS = 5_000
+# r155: a summary that ran out of room or came back in the wrong shape (400
+# json_validate_failed: two PDFs on 11/27) is asked for once more, with more.
+SUMMARY_TOKENS = (1_400, 2_400)
+# r168: Groq's minute holds 1,000 output tokens for the vision model and it
+# refuses outright a request that asks for more (「…
+# 」: 11/24, 11/28, waiting does not help). An
+# image's answer took 168-210 tokens when measured on 11/29.
+VISION_TOKENS = 900
+# r168: 800 ran out before the JSON was whole once (11/27, 「…
+# 」); the reasoning is counted in it too.
+COMMAND_TOKENS = 1_400
+# r176: the user (11/29), shown the 20b reading 「…」 as deleting a note
+# when the 120b's minute was spent: wait for the 120b instead, when Groq says
+# it is this many seconds or fewer; past it, the 20b reads as before (r160).
+WAIT_FOR_READER_SECONDS = 10.0
+_TRY_AGAIN_RE = re.compile(r"try again in (\d+(?:\.\d+)?)(ms|s)\b")
+
+
+def try_again_in(error: BaseException) -> float | None:
+    """Seconds Groq says to wait after a 429 (「…」);
+    None for any other error, or a 429 that says no time."""
+
+    if not isinstance(error, GroqAIError) or error.status_code != 429:
+        return None
+    found = _TRY_AGAIN_RE.search(f"{error} {error.body}")
+    if found is None:
+        return None
+    return float(found.group(1)) / (1000 if found.group(2) == "ms" else 1)
+
+
+def without_titles(schema: object) -> object:
+    """r173: a schema without pydantic's "title" of each field and model --
+    words the reader is sent on every message that tell it nothing the
+    names and descriptions do not. Only a title that is text goes: a field
+    called title is a name whose value is its schema, and stays."""
+
+    if isinstance(schema, list):
+        return [without_titles(item) for item in schema]
+    if not isinstance(schema, dict):
+        return schema
+    return {key: without_titles(value) for key, value in schema.items()
+            if not (key == "title" and isinstance(value, str))}
+
+
+# r173: the reader's schema grew with the lookups; sent without the titles.
+READING_SCHEMA = without_titles(Understanding.model_json_schema())
 
 
 class GroqAIError(RuntimeError):
-    def __init__(self, message: str, status_code: int | None = None):
+    def __init__(self, message: str, status_code: int | None = None, body: str = ""):
         super().__init__(message)
         self.status_code = status_code
+        # r168: the whole answer, not the first 500 characters of the message.
+        self.body = body
+
+
+def _refused_for_shape(error: GroqAIError) -> dict | None:
+    """r168: the answer Groq refused for its JSON shape, when it is a whole
+    object -- or one object wrapped in a list, which gpt-oss-20b sometimes
+    writes (11/17, 11/27: 「…」). The program's
+    own models check it as they check any answer. None when there is no
+    whole answer (cut off: 「…」)."""
+
+    if error.status_code != 400 or "json_validate_failed" not in error.body:
+        return None
+    try:
+        generated = json.loads(error.body)["error"]["failed_generation"]
+        answer = json.loads(_JSON_FENCE_RE.sub("", str(generated)).strip())
+    except (ValueError, KeyError, TypeError):
+        return None
+    if isinstance(answer, list) and len(answer) == 1:
+        answer = answer[0]
+    return answer if isinstance(answer, dict) else None
+
+
+def _worth_another(error: BaseException) -> bool:
+    """r160: a failure another model may not have: busy, down, unreachable,
+    or a reading that did not fit the schema. Not 400/401/403 (the request
+    or the key -- the same for every model)."""
+
+    if isinstance(error, GroqAIError):
+        return error.status_code is None or error.status_code == 429 or error.status_code >= 500
+    return True  # ValueError: invalid JSON or a reading the schema refused
 
 
 class GroqService:
@@ -90,11 +181,13 @@ class GroqService:
         client: httpx.AsyncClient | None = None,
         text_model: str = "openai/gpt-oss-20b",
         understanding_model: str = "openai/gpt-oss-120b",
+        understanding_fallback_model: str = "",
     ):
         self.api_key = api_key
         self.vision_model = vision_model
         self.text_model = text_model
         self.understanding_model = understanding_model
+        self.understanding_fallback_model = understanding_fallback_model
         self.base_url = "https://api.groq.com/openai/v1/chat/completions"
         self.client = client or httpx.AsyncClient(
             timeout=httpx.Timeout(45.0, connect=15.0),
@@ -122,14 +215,23 @@ class GroqService:
             "請整理這份私人記事。只根據內容，不得捏造。摘要使用繁體中文，"
             "搜尋文字要包含人名、地點、日期、物件、顏色、品牌、金額、行動、"
             "同義詞與常見口語說法，讓使用者日後只記得模糊描述也能找到。\n"
-            "summary 限制 120 字，tags 最多 8 個，searchable_text 限制 1200 字，"
-            "務必回傳完整 JSON，不要重複整份原文。\n"
-            f"標題：{title or '無'}\n\n內容：\n{content[:80_000]}"
+            f"{note_limits(TEXT_SEARCH_CHARS)}\n"
+            f"標題：{title or '無'}\n\n內容：\n{content[:SUMMARY_INPUT_CHARS]}"
         )
+        for attempt, max_tokens in enumerate(SUMMARY_TOKENS):
+            try:
+                return await self._summarize(prompt, max_tokens)
+            except GroqAIError as error:
+                last = attempt == len(SUMMARY_TOKENS) - 1
+                if last or "json_validate_failed" not in str(error):
+                    raise
+        raise AssertionError("unreachable")
+
+    async def _summarize(self, prompt: str, max_tokens: int) -> NoteAnalysis:
         payload = {
             "model": self.text_model,
             "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": 1400,
+            "max_tokens": max_tokens,
             "temperature": 0.1,
             "response_format": {
                 "type": "json_schema",
@@ -227,7 +329,7 @@ class GroqService:
         context: str = "",
     ) -> AssistantCommand:
         prompt = dialogue_prompt(content, context)
-        return await self._structured(prompt, AssistantCommand, max_tokens=800)
+        return await self._structured(prompt, AssistantCommand, max_tokens=COMMAND_TOKENS)
 
     async def understand_confirmation(
         self,
@@ -273,6 +375,13 @@ class GroqService:
             max_tokens=240,
         )
 
+    async def summarize_conversation(self, previous: str, turns: str) -> ConversationSummary:
+        """r158: the earlier conversation as a few points (the 20b text model)."""
+
+        return await self._structured(
+            conversation_summary_prompt(previous, turns), ConversationSummary, max_tokens=600
+        )
+
     async def explain_unavailable(
         self,
         request: str,
@@ -287,10 +396,41 @@ class GroqService:
         with the tokens it used. gpt-oss-120b, not the 20b the other calls
         use: until the user tops up Gemini (「…」), the free
         tier's 120b (1,000 requests a day, 8,000 tokens a minute, measured
-        2026-10-18) reads what the rules cannot."""
+        2026-10-18) reads what the rules cannot.
 
+        r160: when it is busy (429), down (5xx, no connection) or gives no
+        reading that fits, the fallback model reads it once -- its own
+        per-minute limit on the same free tier. The open-source comparison
+        (item 3): OpenClaw tries a list of models in order; Nota had one, and
+        a busy minute sent every message to the rules alone. What it read is
+        checked the same way; the model is on the record."""
+
+        try:
+            return await self._understand(prompt, self.understanding_model)
+        except (GroqAIError, ValueError) as first:
+            error: GroqAIError | ValueError = first
+            wait = try_again_in(error)
+            if wait is not None and wait <= WAIT_FOR_READER_SECONDS:
+                # r176: its minute is nearly back; the better reader is worth it.
+                LOGGER.info("understanding waits %.1fs for %s after 429", wait,
+                            self.understanding_model)
+                await asyncio.sleep(wait + 0.3)
+                try:
+                    return await self._understand(prompt, self.understanding_model)
+                except (GroqAIError, ValueError) as again:
+                    error = again
+            fallback = self.understanding_fallback_model
+            if not fallback or fallback == self.understanding_model or not _worth_another(error):
+                raise
+            LOGGER.info("understanding falls back to %s after %s", fallback,
+                        getattr(error, "status_code", None) or type(error).__name__)
+            reading = await self._understand(prompt, fallback)
+            return Reading(reading.understanding, reading.input_tokens, reading.output_tokens,
+                           model=fallback)
+
+    async def _understand(self, prompt: str, model: str) -> Reading:
         payload = {
-            "model": self.understanding_model,
+            "model": model,
             "messages": [
                 {
                     "role": "system",
@@ -305,7 +445,7 @@ class GroqService:
                 "type": "json_schema",
                 "json_schema": {
                     "name": "Understanding",
-                    "schema": Understanding.model_json_schema(),
+                    "schema": READING_SCHEMA,
                 },
             },
             # Reasoning is counted in max_tokens; low effort leaves the rest
@@ -317,14 +457,25 @@ class GroqService:
         }
         body = await self._chat_completion(payload)
         usage = body.get("usage") or {}
+        details = usage.get("prompt_tokens_details") or {}
         return Reading(
             Understanding.model_validate(self._json_content(body)),
             input_tokens=int(usage.get("prompt_tokens") or 0),
             output_tokens=int(usage.get("completion_tokens") or 0),
+            cached_tokens=int((details.get("cached_tokens") if isinstance(details, dict)
+                               else 0) or 0),
         )
 
     async def _chat_completion_json(self, payload: dict) -> dict:
-        return self._json_content(await self._chat_completion(payload))
+        try:
+            body = await self._chat_completion(payload)
+        except GroqAIError as error:
+            answer = _refused_for_shape(error)
+            if answer is None:
+                raise
+            LOGGER.warning("Groq refused an answer for its JSON shape; it is read here")
+            return answer
+        return self._json_content(body)
 
     async def _chat_completion(self, payload: dict) -> dict:
         headers = {"Authorization": f"Bearer {self.api_key}"}
@@ -336,6 +487,7 @@ class GroqService:
             raise GroqAIError(
                 f"Groq API 呼叫失敗：{response.status_code} {response.text[:500]}",
                 response.status_code,
+                body=response.text,
             )
         try:
             body = response.json()
@@ -356,7 +508,11 @@ class GroqService:
         content = _THINK_BLOCK_RE.sub("", content).strip()
         cleaned = _JSON_FENCE_RE.sub("", content).strip()
         try:
-            return json.loads(cleaned)
+            answer = json.loads(cleaned)
+            # r168: one object wrapped in a list is that object.
+            if isinstance(answer, list) and len(answer) == 1 and isinstance(answer[0], dict):
+                return answer[0]
+            return answer
         except json.JSONDecodeError:
             start = cleaned.find("{")
             end = cleaned.rfind("}")
@@ -381,10 +537,11 @@ class GroqService:
             "（人物、物件、顏色、場景、品牌、文字、UI 元素），只根據實際"
             "看到的內容整理，不得捏造。使用繁體中文，只輸出符合以下 JSON"
             "格式的內容，不要加前言、Markdown 或程式碼區塊：\n"
-            '{"summary": "最多120字的客觀摘要", '
-            '"tags": ["最多8個繁體中文搜尋標籤，不要重複"], '
+            f'{{"summary": "最多{NOTE_SUMMARY_CHARS}字的客觀摘要", '
+            f'"tags": ["最多{NOTE_TAGS}個繁體中文搜尋標籤，不要重複"], '
             '"searchable_text": "整理人名、地點、日期、物件、顏色、品牌、'
-            '金額等可搜尋資訊，最多1200字，不得捏造"}'
+            f'金額等可搜尋資訊，最多{IMAGE_SEARCH_CHARS}字，不得捏造"}}\n'
+            f"{note_limits(IMAGE_SEARCH_CHARS)}"
         )
         if extracted_text.strip():
             prompt += f"\n\n圖片中已擷取的文字：\n{extracted_text[:20_000]}"
@@ -399,7 +556,7 @@ class GroqService:
                     ],
                 }
             ],
-            "max_tokens": 1400,
+            "max_tokens": VISION_TOKENS,
             "temperature": 0.1,
             # qwen/qwen3.6-27b is a reasoning model that otherwise wraps its
             # answer in a <think>...</think> trace before the actual JSON,

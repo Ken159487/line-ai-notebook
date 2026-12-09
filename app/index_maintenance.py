@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import tempfile
@@ -10,6 +11,7 @@ from typing import Any
 
 from app.database import Database
 from app.dialogue import split_text_chunks
+from app.services.ai import PartialAnalysis
 from app.services.extractors import extract_text
 from app.text_index import SEARCH_INDEX_VERSION, canonical_file_metadata
 
@@ -30,6 +32,21 @@ class ReindexSummary:
     index_healthy: bool = True
     structural_error_note_ids: tuple[int, ...] = ()
     reanalyzed: int = 0
+
+
+def notes_waiting_for_analysis(database: Database) -> list[dict[str, Any]]:
+    """r155: saved photos and files whose content was not (fully) read --
+    every model failed, or Groq's minute ran out (error_message set) -- for
+    the background re-read."""
+
+    return [
+        note
+        for user_id in database.list_user_ids()
+        for note in database.list_active_notes(user_id)
+        if note.get("status") == "ready"
+        and note.get("error_message")
+        and note.get("kind") in {"image", "file"}
+    ]
 
 
 def searchable_note_content(note: dict[str, Any]) -> str:
@@ -116,7 +133,7 @@ async def reanalyze_note_content(
     """Retry a note's content analysis after the original save attempt
     failed on every configured AI provider.
 
-    A real 2026-08-18 case: two flight-ticket screenshots saved fine
+    A real 2026-08-18 case: two booking screenshots saved fine
     (status="ready", original file kept in Telegram) but Cloudflare
     returned a malformed response and Gemini timed out for both, in the
     same minute -- _handle_binary's existing exception handler correctly
@@ -147,10 +164,14 @@ async def reanalyze_note_content(
     with tempfile.TemporaryDirectory() as tmp_dir:
         target = Path(tmp_dir) / (name or f"note-{note['id']}")
         target.write_bytes(data)
+        partial: PartialAnalysis | None = None
         try:
             extracted = await asyncio.to_thread(extract_text, target, mime_type)
             if mime_type.startswith(_MEDIA_MIME_PREFIXES) or mime_type in _SUPPORTED_MEDIA_MIMES:
-                analysis = await ai.analyze_media(target, mime_type, extracted)
+                try:
+                    analysis = await ai.analyze_media(target, mime_type, extracted)
+                except PartialAnalysis as error:  # r155: some pages read
+                    analysis, partial = error.analysis, error
             else:
                 file_name = str(note.get("file_name") or "")
                 analysis = await ai.analyze_text(
@@ -168,7 +189,7 @@ async def reanalyze_note_content(
         ).strip(),
         summary=analysis.summary,
         tags_json=json.dumps(analysis.tags, ensure_ascii=False),
-        error_message=None,
+        error_message=str(partial) if partial is not None else None,
     )
     return True
 
@@ -216,12 +237,15 @@ async def reindex_stale_notes(
         # only runs when a caller explicitly opts in by passing `telegram`.
         if telegram is not None:
             reanalyzed_this_user = False
+            # r155: background work, so a busy Groq is waited out.
+            patient = getattr(embedder, "patient", None)
             for note in user_notes:
                 if note.get("error_message") and note.get("kind") in {"image", "file"}:
                     try:
-                        succeeded = await reanalyze_note_content(
-                            database, telegram, embedder, note
-                        )
+                        with patient() if callable(patient) else contextlib.nullcontext():
+                            succeeded = await reanalyze_note_content(
+                                database, telegram, embedder, note
+                            )
                     except Exception:
                         LOGGER.exception(
                             "Content re-analysis crashed for note %s", note["id"]
@@ -294,3 +318,28 @@ async def reindex_stale_notes(
         structural_error_note_ids=structural_note_ids,
         reanalyzed=len(reanalyzed_note_ids),
     )
+
+
+def recover_kept_words(database: Database) -> int:
+    """r169: a text or link note left 'failed' that kept the user's own words
+    is made searchable by them, as every text and link has been saved since
+    r100: ready, its summary its own words (no model is asked), so index
+    maintenance indexes it. In August 6 links and a text were left so --
+    found by nothing, missed by 「…」 and 「…」 (the user
+    11/29: 「…」). How many were recovered."""
+
+    from app.flows.saving import SaveFlow
+
+    recovered = 0
+    for user_id in database.list_user_ids():
+        for note in database.list_active_notes(user_id):
+            words = str(note.get("original_text") or "").strip()
+            if note.get("status") != "failed" or note.get("kind") not in {"text", "link"}:
+                continue
+            if not words:
+                continue
+            analysis = SaveFlow._provisional_analysis(words, SaveFlow._extract_urls(words))
+            database.update_note(int(note["id"]), str(user_id), status="ready",
+                                 summary=analysis.summary, error_message=None)
+            recovered += 1
+    return recovered

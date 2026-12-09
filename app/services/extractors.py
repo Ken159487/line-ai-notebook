@@ -87,6 +87,27 @@ def _extract_pdf(path: Path) -> str:
     return "\n\n".join(parts)
 
 
+def pdf_page_count(path: Path) -> int:
+    with fitz.open(path) as document:
+        return document.page_count
+
+
+def render_pdf_pages(path: Path, folder: Path, max_pages: int, zoom: float = 2.0) -> list[Path]:
+    """r154: the first pages of a PDF as PNG images, for a scanned PDF that
+    has no text to extract (on 11/21 two were saved with only their file
+    name: neither model takes a PDF itself)."""
+
+    pages: list[Path] = []
+    with fitz.open(path) as document:
+        for index, page in enumerate(document):
+            if index >= max_pages:
+                break
+            target = folder / f"page-{index + 1}.png"
+            page.get_pixmap(matrix=fitz.Matrix(zoom, zoom)).save(target)
+            pages.append(target)
+    return pages
+
+
 def _extract_docx(path: Path) -> str:
     document = Document(path)
     parts = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]

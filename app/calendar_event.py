@@ -32,11 +32,21 @@ fetches again by itself. The reminder cards no longer carry the button.
 - Cancelled reminders leave the feed. r131: so do sent ones -- the user
   found a reminder that had already gone off still in the calendar and
   asked for it gone; the calendar holds what is still to come.
+
+r139: only what the person added. The user set 「…」,
+never tapped 加入行事曆, and found it in the calendar anyway -- the second
+time they asked why (r137 was the first). Subscribing is the pipe; 加入行事曆
+(the card's button, or said: 「…」) is what puts a
+reminder in it, and 從行事曆移除 takes it out. The mark lives in the
+reminder's resolution JSON (``"calendar": true``), so a series keeps it from
+week to week and neither database needs a new column. Dated to-dos have no
+such button, so they no longer go in either.
 """
 
 from __future__ import annotations
 
 import html
+import json
 import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -45,7 +55,6 @@ from zoneinfo import ZoneInfo
 
 from itsdangerous import BadSignature, URLSafeSerializer
 
-from app.cards import CARD_COLOURS
 from app.dialogue import normalize_reminder_content
 from app.reminder_repeat import RepeatRule, reminder_repeat
 from app.security import DownloadSigner
@@ -56,13 +65,14 @@ CALENDAR_TTL_SECONDS = 400 * 24 * 60 * 60
 EVENT_MINUTES = 15
 FEED_SALT = "nota-calendar-feed"
 FEED_HISTORY_DAYS = 30
-FEED_AHEAD_DAYS = 400
 MAX_FEED_EVENTS = 500
 # r129: a calendar fetching the feed means it is subscribed; the reminder
 # cards then say so instead of offering 加入行事曆 again (an iPhone would add
 # a second, duplicate subscription). Fetched every 15 minutes to a few hours.
 FEED_SEEN_KEY = "calendar_feed_seen"
 FEED_SEEN_DAYS = 3
+# r139: the reminder's own mark that its person added it to the calendar.
+CALENDAR_KEY = "calendar"
 _CALENDAR_CLIENT_RE = re.compile(r"dataaccessd|calendar|ical", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://[^\s<>\"']+")
 _TRAILING = "，,。.!！?？：:；;）)」』"
@@ -85,16 +95,9 @@ def calendar_signer(settings: Any) -> DownloadSigner:
     return DownloadSigner(settings.download_signing_key, CALENDAR_TTL_SECONDS, salt=CALENDAR_SALT)
 
 
-def calendar_url(settings: Any, reminder_id: int, owner_id: str) -> str:
-    """The 「…」 link, or "" when Nota has no public address."""
-
-    base = str(getattr(settings, "public_base_url", "") or "").rstrip("/")
-    if not base or not owner_id:
-        return ""
-    token = calendar_signer(settings).create(int(reminder_id), owner_id)
-    # LINE opens a link that carries openExternalBrowser=1 in the phone's own
-    # browser. No .ics at the end: an iPhone would subscribe to it (r127).
-    return f"{base}/calendar/{token}?openExternalBrowser=1"
+# r165: the per-reminder link (calendar_url, r127) is gone -- since r139 a
+# reminder goes into the calendar subscription instead. The /calendar/<token>
+# route still serves the links sent before, until they expire.
 
 
 def _links(content: str) -> list[str]:
@@ -184,36 +187,6 @@ def _reminder_event(reminder: dict[str, Any], *, now: datetime, target: str = ""
     return [*lines, f"DESCRIPTION:{_escape(chr(10).join(notes))}", "END:VEVENT"]
 
 
-def _item_event(item: dict[str, Any], *, now: datetime) -> list[str]:
-    """A dated to-do or event (r128): a whole-day one on its day(s), a timed
-    one at its time."""
-
-    kind = "行程" if item.get("item_type") == "event" else "待辦"
-    lines = [
-        "BEGIN:VEVENT",
-        f"UID:nota-item-{int(item['id'])}@nota",
-        f"DTSTAMP:{now.astimezone(UTC):%Y%m%dT%H%M%SZ}",
-    ]
-    start_value = item.get("start_at") or item.get("due_at")
-    start = _moment(start_value)
-    if item.get("all_day") and item.get("start_at"):
-        last = _moment(item.get("end_at") or start_value).date()
-        lines += [
-            f"DTSTART;VALUE=DATE:{start.date():%Y%m%d}",
-            f"DTEND;VALUE=DATE:{last + timedelta(days=1):%Y%m%d}",
-        ]
-    else:
-        end = _moment(item["end_at"]) if item.get("end_at") else start
-        end = max(end, start + timedelta(minutes=EVENT_MINUTES))
-        lines += [
-            f"DTSTART;TZID=Asia/Taipei:{start:%Y%m%dT%H%M%S}",
-            f"DTEND;TZID=Asia/Taipei:{end:%Y%m%dT%H%M%S}",
-        ]
-    title = " ".join(str(item.get("title") or "").split()) or kind
-    note = f"Nota {kind} #{int(item['id'])}"
-    return [*lines, f"SUMMARY:{_escape(title)}", f"DESCRIPTION:{_escape(note)}", "END:VEVENT"]
-
-
 def _document(events: list[list[str]], header: list[str] | None = None) -> str:
     lines = [
         "BEGIN:VCALENDAR",
@@ -277,23 +250,37 @@ def is_calendar_client(user_agent: str) -> bool:
     return bool(_CALENDAR_CLIENT_RE.search(user_agent)) and not user_agent.startswith("Mozilla/")
 
 
+def added_to_calendar(reminder: dict[str, Any] | None) -> bool:
+    """…"""
+
+    if not reminder:
+        return False
+    resolution = reminder.get("resolution_json") or reminder.get("resolution") or {}
+    if isinstance(resolution, str):
+        try:
+            resolution = json.loads(resolution or "{}")
+        except json.JSONDecodeError:
+            return False
+    return isinstance(resolution, dict) and resolution.get(CALENDAR_KEY) is True
+
+
 def feed_ics(
     reminders: list[dict[str, Any]],
-    items: list[dict[str, Any]],
     *,
     now: datetime,
     target_of: Callable[[dict[str, Any]], str] = lambda reminder: "",
 ) -> str:
-    """A person's calendar: their reminders and dated to-dos, as events."""
+    """A person's calendar: the reminders they added to it, as events. r139:
+    a reminder they never added stays out, whatever the caller passes."""
 
+    added = [reminder for reminder in reminders if added_to_calendar(reminder)]
     events = [
         _reminder_event(reminder, now=now, target=target_of(reminder))
-        for reminder in reminders[:MAX_FEED_EVENTS]
+        for reminder in added[:MAX_FEED_EVENTS]
     ]
-    events += [_item_event(item, now=now) for item in items[: MAX_FEED_EVENTS - len(events)]]
     header = [
         "X-WR-CALNAME:Nota 提醒",
-        f"X-WR-CALDESC:{_escape('你在 LINE 跟 Nota 設定的提醒和待辦')}",
+        f"X-WR-CALDESC:{_escape('你在 LINE 按「加入行事曆」的 Nota 提醒')}",
         "X-WR-TIMEZONE:Asia/Taipei",
         "REFRESH-INTERVAL;VALUE=DURATION:PT15M",
         "X-PUBLISHED-TTL:PT15M",
@@ -309,18 +296,19 @@ _PAGE = """<!doctype html>
 <meta name="robots" content="noindex">
 <title>加入行事曆 · Nota</title>
 <style>
-body{margin:0;background:#F2F3F6;font-family:-apple-system,"PingFang TC","Noto Sans TC",sans-serif;
-color:#1B1F27;display:flex;justify-content:center;padding:32px 16px}
-main{width:100%;max-width:360px}
-.card{background:__COLOUR__;color:#FFFFFF;border-radius:20px;padding:24px}
-.label{font-size:13px;color:#F3D9E2;margin:0}
-h1{font-size:22px;line-height:1.45;margin:6px 0 4px}
-.when{font-size:16px;font-weight:700;margin:0}
-.note{font-size:13px;color:#F3D9E2;margin:10px 0 0}
-a.add{display:block;margin-top:22px;height:48px;line-height:48px;border-radius:24px;
-background:#FFFFFF;color:__COLOUR__;font-size:16px;font-weight:700;text-align:center;
-text-decoration:none}
-.hint{font-size:13px;line-height:1.6;color:#4A5160;margin:16px 0 0}
+body{margin:0;background:#F5F5F7;font-family:-apple-system,"PingFang TC","Noto Sans TC",sans-serif;
+color:#1D1D1F;display:flex;justify-content:center;padding:40px 16px}
+main{width:100%;max-width:360px;text-align:center}
+.card{background:#FFFFFF;border-radius:8px;padding:40px 24px 24px}
+.label{font-size:14px;color:#707070;margin:0}
+h1{font-size:28px;line-height:1.18;margin:8px 0 12px}
+.when{font-size:17px;margin:0}
+.note{font-size:14px;color:#707070;margin:12px 0 0}
+a.add{display:block;margin-top:24px;height:44px;line-height:44px;border-radius:980px;
+background:#0071E3;color:#FFFFFF;font-size:17px;text-decoration:none}
+.hint{font-size:14px;line-height:1.47;color:#707070;margin:16px 0 0}
+@media (prefers-color-scheme:dark){body{background:#000000;color:#F5F5F7}
+.card{background:#1D1D1F}.label,.note,.hint{color:#A1A1A6}}
 </style>
 </head>
 <body>
@@ -353,7 +341,7 @@ def calendar_page(reminder: dict[str, Any], *, event_path: str, when: str) -> st
         if reminder_repeat(reminder) is not None
         else ""
     )
-    page = _PAGE.replace("__COLOUR__", CARD_COLOURS["reminder"])
+    page = _PAGE
     page = page.replace("__REPEAT__", repeat)
     page = page.replace("__EVENT__", html.escape(event_path, quote=True))
     page = page.replace("__WHEN__", html.escape(when))

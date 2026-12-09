@@ -94,26 +94,6 @@ def strip_bot_mentions(message: dict[str, Any]) -> str:
     return encoded.decode("utf-16-le").strip()
 
 
-def strip_all_user_mentions(message: dict[str, Any]) -> str:
-    text = str(message.get("text") or "")
-    ranges: list[tuple[int, int]] = []
-    for mentionee in (message.get("mention") or {}).get("mentionees") or []:
-        if not isinstance(mentionee, dict) or mentionee.get("type") != "user":
-            continue
-        try:
-            start = int(mentionee["index"])
-            length = int(mentionee["length"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if start >= 0 and length > 0:
-            ranges.append((start, start + length))
-    encoded = text.encode("utf-16-le")
-    for start, end in sorted(ranges, reverse=True):
-        byte_start = start * 2
-        byte_end = end * 2
-        if 0 <= byte_start <= byte_end <= len(encoded):
-            encoded = encoded[:byte_start] + encoded[byte_end:]
-    return encoded.decode("utf-16-le").strip()
 
 
 def group_message_for_processing(event: dict[str, Any]) -> dict[str, Any] | None:

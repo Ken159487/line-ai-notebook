@@ -128,6 +128,28 @@ def grounded_answer_prompt(question: str, context: str) -> str:
     )
 
 
+def conversation_summary_prompt(previous: str, turns: str) -> str:
+    """r158: the earlier conversation written again as a few points, so the
+    reader still knows what was being talked about once the turns are gone."""
+
+    return (
+        "你在整理使用者和 Nota（LINE 上的記事助理）較早的對話，讓 Nota 之後還知道前面在談什麼。"
+        "把「之前的摘要」和「新的對話」合併成最多 8 條重點（points），"
+        "每條一句、繁體中文、40 字以內：\n"
+        "- 只留之後可能再提到的事：使用者說的計畫、行程、偏好、身分與事實、正在討論的主題、"
+        "Nota 問到一半或答應的事。\n"
+        "- 每條寫上日期（例如 11/27），之後才知道是什麼時候說的。\n"
+        "- Nota 已經做完的事（設好的提醒、存好的記事、記好的帳）資料裡都有，只用一句帶過，"
+        "例如「11/27 記了 11 月的飲食帳」。\n"
+        "- 較舊、之後不太會再提的事可以拿掉；不要編造對話裡沒有的內容。\n"
+        "另外在 facts 列出使用者自己明確說出、之後一直成立的事（最多 3 條），例如過敏、職業或學校、"
+        "家人或寵物的名字、長期的偏好；每條附上使用者原話中說出這件事的一段（quote，逐字照抄）。"
+        "計畫、行程、一次性的事、對 Nota 的指令、Nota 說的話都不要放；沒有就留空。\n\n"
+        f"之前的摘要：\n{previous.strip() or '無'}\n\n"
+        f"新的對話（舊到新）：\n{turns.strip()}"
+    )
+
+
 def conversation_answer_prompt(message: str, context: str = "") -> str:
     return (
         "你是繁體中文私人記事助理。請對目前訊息做簡短、自然且切題的對話回應。"
@@ -152,10 +174,34 @@ def unavailable_prompt(request: str, context: str = "", reason: str = "") -> str
 def rewrite_search_prompt(request: str, context: str) -> str:
     return (
         "把目前訊息結合最近對話，改寫成一條可直接檢索私人資料的精簡查詢。"
+        "最近對話只用來補足目前訊息裡『那個、剛剛、還有、其他』指的東西；"
+        "和目前訊息無關的話題（例如前面在記帳）不要放進查詢。"
         "只保留使用者真正描述的主體、特徵、時間與類型；可以加入常見同義詞，"
         "但不得加入對話中沒有的具體人物、物品、品牌或事件。移除『我之前有傳』"
         "『找給我』『傳給我』等操作語句；不要把圖片中的時間、數字或動作誤當提醒時間。"
         "保留檔名、品牌、URL、程式語言、上下/裡外/包含/排除等關係。最多 12 個關鍵詞、80 個中文字。"
         "不要回答問題。\n\n"
         f"最近對話：\n{context[:12000]}\n\n目前訊息：\n{request[:4000]}"
+    )
+
+
+# r168: how long a note's analysis may be -- said in every prompt that asks
+# for one -- and the room each answer gets (tests/test_model_answers_r168.py
+# checks the two agree). A Chinese character takes up to about 1.5 tokens:
+# Cloudflare was asked for 1,200 characters of search text with room for
+# 1,400 tokens, and from 11/20 every one of its answers was cut off.
+NOTE_SUMMARY_CHARS = 120
+NOTE_TAGS = 8
+TEXT_SEARCH_CHARS = 500
+IMAGE_SEARCH_CHARS = 350
+
+
+def note_limits(search_chars: int) -> str:
+    """The sentence of limits for a note's analysis. One JSON object: Groq
+    refused answers wrapped in a list (11/17, 11/27)."""
+
+    return (
+        f"summary 限制 {NOTE_SUMMARY_CHARS} 字，tags 最多 {NOTE_TAGS} 個，"
+        f"searchable_text 限制 {search_chars} 字；只回傳一個 JSON 物件（不要包成陣列），"
+        "務必完整，不要重複整份原文。"
     )

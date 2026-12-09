@@ -2082,19 +2082,6 @@ class Database(SqliteLedger):
             ).fetchall()
             return [dict(row) for row in rows]
 
-    def search_pool(self, user_id: str, limit: int = 3000) -> list[dict[str, Any]]:
-        with self._lock, self._connect() as connection:
-            rows = connection.execute(
-                """
-                SELECT * FROM notes
-                WHERE user_id = ? AND deleted_at IS NULL AND status = 'ready'
-                ORDER BY created_at DESC
-                LIMIT ?
-                """,
-                (user_id, limit),
-            ).fetchall()
-            return [dict(row) for row in rows]
-
     def replace_content_chunks(
         self,
         note_id: int,
@@ -2297,9 +2284,11 @@ class Database(SqliteLedger):
             return [dict(row) for row in rows]
 
     def list_active_notes(self, user_id: str) -> list[dict[str, Any]]:
+        # r169: newest first, as PostgreSQL gives them.
         with self._lock, self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM notes WHERE user_id = ? AND deleted_at IS NULL",
+                "SELECT * FROM notes WHERE user_id = ? AND deleted_at IS NULL "
+                "ORDER BY created_at DESC, id DESC",
                 (user_id,),
             ).fetchall()
             return [dict(row) for row in rows]
@@ -2310,6 +2299,78 @@ class Database(SqliteLedger):
                 "SELECT user_id FROM users ORDER BY created_at, user_id"
             ).fetchall()
             return [str(row["user_id"]) for row in rows]
+
+    def requeue_refused_storage_deletions(self) -> int:
+        """r167: the originals Telegram refused to delete (over 48 hours old)
+        failed for good; delete_message overwrites those now, so they are
+        queued again. Once: a later failure says something else."""
+
+        now = utc_now()
+        with self._lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE storage_deletions
+                SET status = 'pending', attempts = 0, available_at = ?, lease_until = NULL,
+                    last_error = NULL, updated_at = ?
+                WHERE status = 'failed' AND lower(last_error) LIKE ?
+                """,
+                (now, now, "%can't be deleted%"),
+            )
+            connection.commit()
+            return max(cursor.rowcount, 0)
+
+    def scope_storage_message_ids(self, user_id: str) -> list[int]:
+        """r167: the Telegram store messages of every note of the chat, deleted
+        ones too (their originals may still be waiting to be removed)."""
+
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                "SELECT telegram_message_id FROM notes "
+                "WHERE user_id = ? AND telegram_message_id IS NOT NULL",
+                (user_id,),
+            ).fetchall()
+            return [int(row["telegram_message_id"]) for row in rows]
+
+    def purge_scope(self, user_id: str) -> dict[str, int]:
+        """r167: every row of one chat, table by table, in one transaction
+        (app/data_deletion.py). A table a foreign key holds back is tried
+        again after the others; the identity row (users) stays."""
+
+        from app.data_deletion import SQLITE_PURGE
+
+        counts: dict[str, int] = {}
+        with self._lock, self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                left = list(SQLITE_PURGE)
+                while left:
+                    progress = False
+                    for table, where in list(left):
+                        connection.execute("SAVEPOINT purge_step")
+                        try:
+                            cursor = connection.execute(
+                                f"DELETE FROM {table} WHERE {where}",  # noqa: S608 -- fixed names
+                                (user_id,) * where.count("?"),
+                            )
+                        except sqlite3.IntegrityError:
+                            connection.execute("ROLLBACK TO SAVEPOINT purge_step")
+                            connection.execute("RELEASE SAVEPOINT purge_step")
+                            continue
+                        connection.execute("RELEASE SAVEPOINT purge_step")
+                        counts[table] = max(cursor.rowcount, 0)
+                        left.remove((table, where))
+                        progress = True
+                    if not progress:
+                        raise RuntimeError(f"These tables could not be emptied: {left}")
+                jobs = connection.execute(
+                    "DELETE FROM jobs WHERE payload_json LIKE ?", (f'%"{user_id}"%',)
+                )
+                counts["jobs"] = max(jobs.rowcount, 0)
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+        return counts
 
     def rebuild_lexical_indexes(self) -> None:
         """Rebuild every lexical index from canonical active-note data."""
@@ -3369,36 +3430,6 @@ class Database(SqliteLedger):
             )
         return self.get_reminder(reminder_id, user_id)
 
-    def claim_due_reminder(self, max_attempts: int) -> dict[str, Any] | None:
-        now = utc_now()
-        with self._lock, self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            row = connection.execute(
-                """
-                SELECT * FROM reminders
-                WHERE status IN ('scheduled', 'queued') AND due_at <= ?
-                  AND available_at <= ? AND attempts < ?
-                ORDER BY due_at, id
-                LIMIT 1
-                """,
-                (now, now, max_attempts),
-            ).fetchone()
-            if row is None:
-                connection.commit()
-                return None
-            connection.execute(
-                """
-                UPDATE reminders
-                SET status = 'sending', attempts = attempts + 1, updated_at = ?
-                WHERE id = ?
-                """,
-                (now, row["id"]),
-            )
-            connection.commit()
-            result = dict(row)
-            result["attempts"] += 1
-            return result
-
     def claim_next_delivery(self, max_attempts: int) -> dict[str, Any] | None:
         """Atomically move one due delivery from queued to a leased attempt."""
 
@@ -3895,44 +3926,6 @@ class Database(SqliteLedger):
                 ),
             )
 
-    def complete_reminder(self, reminder_id: int) -> None:
-        now = utc_now()
-        with self._lock, self._connect() as connection:
-            connection.execute(
-                """
-                UPDATE reminders
-                SET status = 'sent', sent_at = ?, updated_at = ?
-                WHERE id = ? AND status = 'sending'
-                """,
-                (now, now, reminder_id),
-            )
-
-    def fail_reminder(
-        self,
-        reminder_id: int,
-        attempts: int,
-        error: str,
-        max_attempts: int,
-    ) -> None:
-        now = datetime.now(UTC)
-        terminal = attempts >= max_attempts
-        available = now + timedelta(seconds=5)
-        with self._lock, self._connect() as connection:
-            connection.execute(
-                """
-                UPDATE reminders
-                SET status = ?, available_at = ?, last_error = ?, updated_at = ?
-                WHERE id = ? AND status = 'sending'
-                """,
-                (
-                    "failed" if terminal else "scheduled",
-                    available.isoformat(),
-                    error[:2000],
-                    now.isoformat(),
-                    reminder_id,
-                ),
-            )
-
     def calendar_reminders(
         self, user_id: str, since: datetime, limit: int = 500
     ) -> list[dict[str, Any]]:
@@ -3950,6 +3943,41 @@ class Database(SqliteLedger):
                 (user_id, since.astimezone(UTC).isoformat(), int(limit)),
             ).fetchall()
             return [dict(row) for row in rows]
+
+    def set_reminder_calendar(
+        self, reminder_id: int, user_id: str, added: bool
+    ) -> dict[str, Any] | None:
+        """r139: 加入行事曆 / 從行事曆移除 -- the reminder's own mark (a series'
+        for every week). None when it is not still to come."""
+
+        with self._lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT resolution_json FROM reminders
+                WHERE id = ? AND user_id = ? AND status IN ('scheduled', 'queued', 'sending')
+                """,
+                (reminder_id, user_id),
+            ).fetchone()
+            if row is None:
+                return None
+            try:
+                resolution = json.loads(row["resolution_json"] or "{}")
+            except (TypeError, json.JSONDecodeError):
+                resolution = {}
+            if not isinstance(resolution, dict):
+                resolution = {}
+            if added:
+                resolution["calendar"] = True
+            else:
+                resolution.pop("calendar", None)
+            connection.execute(
+                "UPDATE reminders SET resolution_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(resolution, ensure_ascii=False), utc_now(), reminder_id),
+            )
+            updated = connection.execute(
+                "SELECT * FROM reminders WHERE id = ?", (reminder_id,)
+            ).fetchone()
+            return dict(updated) if updated else None
 
     def reminders_between(
         self,
@@ -4786,6 +4814,33 @@ class Database(SqliteLedger):
                 (status, now, now, task_id, user_id),
             )
 
+    def conversation_events_of(
+        self, user_id: str, event_types: tuple[str, ...], *, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        """r143: the events of these types (「…」…), oldest first."""
+
+        marks = ", ".join("?" for _ in event_types)
+        with self._lock, self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT role, event_type, content, intent, entities_json, action_status,
+                       source_message_id, created_at
+                FROM conversation_events
+                WHERE user_id = ? AND event_type IN ({marks})
+                ORDER BY id DESC LIMIT ?
+                """,
+                (user_id, *event_types, max(1, int(limit))),
+            ).fetchall()
+        events = []
+        for row in reversed(rows):
+            event = dict(row)
+            try:
+                event["entities"] = json.loads(event.pop("entities_json") or "{}")
+            except json.JSONDecodeError:
+                event["entities"] = {}
+            events.append(event)
+        return events
+
     def recent_conversation(
         self,
         user_id: str,
@@ -4843,9 +4898,12 @@ class Database(SqliteLedger):
     ) -> dict[str, Any] | None:
         cutoff = (datetime.now(UTC) - timedelta(minutes=max_age_minutes)).isoformat()
         with self._lock, self._connect() as connection:
+            # r145: only this chat's own key, as Postgres does -- it deleted
+            # every chat's every context older than this caller's limit.
             connection.execute(
-                "DELETE FROM conversation_contexts WHERE updated_at < ?",
-                (cutoff,),
+                "DELETE FROM conversation_contexts "
+                "WHERE user_id = ? AND context_key = ? AND updated_at < ?",
+                (user_id, context_key, cutoff),
             )
             row = connection.execute(
                 """

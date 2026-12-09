@@ -28,9 +28,8 @@ from fastapi.responses import (
 )
 from PIL import Image
 
-from app import cards
+from app import cards, sent_messages
 from app.calendar_event import (
-    FEED_AHEAD_DAYS,
     FEED_HISTORY_DAYS,
     FEED_SEEN_KEY,
     MAX_FEED_EVENTS,
@@ -43,6 +42,7 @@ from app.calendar_event import (
 )
 from app.cards import is_card_command, is_nota_postback
 from app.config import Settings
+from app.data_export import export_path, export_signer, remove_old_exports
 from app.database import Database
 from app.download_cache import DownloadCache
 from app.group_context import (
@@ -54,7 +54,11 @@ from app.group_context import (
     is_waiting_request,
     referenced_message_event,
 )
-from app.index_maintenance import reindex_stale_notes
+from app.index_maintenance import (
+    notes_waiting_for_analysis,
+    recover_kept_words,
+    reindex_stale_notes,
+)
 from app.ledger_art import art_dir, cached, read_token
 from app.line_events import (
     group_message_for_processing,
@@ -175,6 +179,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     configure_application_logging(
         resolved_settings.log_level,
         json_logs=resolved_settings.json_logs,
+        # r152: also kept on the SSD -- the journal holds about four days.
+        folder=Path(resolved_settings.data_dir) / "logs",
     )
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
@@ -228,6 +234,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             resolved_settings.groq_vision_model,
             text_model=resolved_settings.groq_text_model,
             understanding_model=resolved_settings.groq_understanding_model,
+            understanding_fallback_model=(
+                resolved_settings.groq_understanding_fallback_model
+            ),
         )
         if resolved_settings.groq_api_key
         else None
@@ -239,6 +248,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         embedding_provider=resolved_settings.embedding_provider,
         local_embedding=local_embedding,
         understanding_provider=resolved_settings.understanding_provider,
+        lookups=resolved_settings.lookups,
     )
     shadow_ai: AIService | None = None
     shadow_search: SearchService | None = None
@@ -382,6 +392,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             _run_index_maintenance(database, ai, telegram, resolved_settings),
             name="embedding-index-maintenance",
         )
+        reread_task = asyncio.create_task(
+            _reread_loop(database, ai, telegram), name="content-reread"
+        )
+        deletion_task = asyncio.create_task(
+            _data_deletion_loop(resolved_settings, database, telegram, line),
+            name="data-deletion",
+        )
         group_context_cleanup_task = asyncio.create_task(
             _group_context_cleanup_loop(resolved_settings, database),
             name="group-context-cleanup",
@@ -412,6 +429,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             reminder_task,
             storage_cleanup_task,
             index_maintenance_task,
+            reread_task,
+            deletion_task,
             group_context_cleanup_task,
             download_cache_cleanup_task,
             *notify_listener_tasks,
@@ -424,6 +443,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             reminder_task.cancel()
             storage_cleanup_task.cancel()
             index_maintenance_task.cancel()
+            reread_task.cancel()
+            deletion_task.cancel()
             group_context_cleanup_task.cancel()
             download_cache_cleanup_task.cancel()
             for notify_listener_task in notify_listener_tasks:
@@ -433,6 +454,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reminder_task,
                 storage_cleanup_task,
                 index_maintenance_task,
+                reread_task,
+                deletion_task,
                 group_context_cleanup_task,
                 download_cache_cleanup_task,
                 *notify_listener_tasks,
@@ -607,6 +630,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
         )
 
+    @app.get("/export/{token}")
+    async def data_export_file(token: str) -> Response:
+        """r166: the ZIP of 「…」, for the link's day."""
+
+        if not await download_rate_limiter.allow(token):
+            raise HTTPException(status_code=429, detail="Too many requests for this link")
+        try:
+            claims = export_signer(resolved_settings).verify(token)
+        except DownloadTokenError as error:
+            raise HTTPException(status_code=403, detail="This link is not valid") from error
+        path = export_path(resolved_settings, str(claims["user_id"]), int(claims["note_id"]))
+        if not path.exists():
+            raise HTTPException(status_code=404, detail="This export is gone")
+        stamp = datetime.fromtimestamp(int(claims["note_id"]), TAIPEI)
+        return FileResponse(
+            path,
+            media_type="application/zip",
+            filename=f"nota-{stamp:%Y%m%d-%H%M}.zip",
+            headers={"Cache-Control": "private, no-store"},
+        )
+
     @app.get("/preview/{token}")
     async def preview(token: str) -> Response:
         if not await download_rate_limiter.allow(token):
@@ -691,8 +735,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/calendar/feed/{token}.ics")
     async def calendar_feed(token: str, request: Request) -> Response:
-        # r128: one person's own calendar subscription -- the reminders and
-        # dated to-dos of their own chat with Nota, never a group's.
+        # r128: one person's own calendar subscription -- the reminders of
+        # their own chat with Nota, never a group's. r139: only the ones they
+        # added (加入行事曆); dated to-dos no longer go in.
         if not await download_rate_limiter.allow(token):
             metrics.increment("download_rate_limited_total")
             raise HTTPException(status_code=429, detail="Too many requests for this link")
@@ -704,12 +749,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         reminders = await asyncio.to_thread(
             database.calendar_reminders, owner, since, MAX_FEED_EVENTS
         )
-        items = await asyncio.to_thread(
-            database.temporal_items_between, owner, since, now + timedelta(days=FEED_AHEAD_DAYS)
-        )
-        body = feed_ics(
-            reminders, items, now=now, target_of=Processor._reminder_row_target_label
-        )
+        body = feed_ics(reminders, now=now, target_of=Processor._reminder_row_target_label)
         agent = request.headers.get("user-agent", "")
         if is_calendar_client(agent):
             # r129: subscribed -- the reminder cards say so from now on.
@@ -1022,6 +1062,7 @@ async def _group_context_cleanup_loop(
 ) -> None:
     while True:
         try:
+            remove_old_exports(settings)  # r166: a data export lives a day
             for cached_path in database.cleanup_expired_chat_context():
                 Path(cached_path).unlink(missing_ok=True)
             files = [
@@ -1043,6 +1084,77 @@ async def _group_context_cleanup_loop(
         except Exception:
             LOGGER.exception("Group context cleanup failed")
         await asyncio.sleep(600)
+
+
+REREAD_EVERY_SECONDS = 600
+REREAD_TRIES = 3
+
+
+DELETION_EVERY_SECONDS = 600
+
+
+async def _data_deletion_loop(
+    settings: Settings,
+    database: Database,
+    telegram: TelegramClient,
+    line: LineClient,
+    *,
+    every: float = DELETION_EVERY_SECONDS,
+    rounds: int | None = None,
+) -> None:
+    """r167: carry out the 「…」 requests whose week is up,
+    every ten minutes. `rounds` ends the loop (tests)."""
+
+    from app.data_deletion import run_due_deletions
+
+    done = 0
+    while rounds is None or done < rounds:
+        try:
+            await run_due_deletions(database, telegram, line, settings)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("The data deletion check failed")
+        done += 1
+        if rounds is not None and done >= rounds:
+            return
+        await asyncio.sleep(every)
+
+
+async def _reread_loop(
+    database: Database,
+    ai: AIService,
+    telegram: TelegramClient,
+    *,
+    every: float = REREAD_EVERY_SECONDS,
+    rounds: int | None = None,
+) -> None:
+    """r155: photos and files whose content was not (fully) read are read
+    again every ten minutes, waiting out a busy Groq; they used to wait for
+    the next restart (the Pi had gone nine days without one). A note is
+    tried at most REREAD_TRIES times a run, so one no model reads does not
+    call them forever. `rounds` ends the loop (tests)."""
+
+    tries: dict[int, int] = {}
+    done = 0
+    while rounds is None or done < rounds:
+        done += 1
+        await asyncio.sleep(every)
+        try:
+            waiting = await asyncio.to_thread(notes_waiting_for_analysis, database)
+            due = [note for note in waiting if tries.get(int(note["id"]), 0) < REREAD_TRIES]
+            if not due:
+                continue
+            for note in due:
+                tries[int(note["id"])] = tries.get(int(note["id"]), 0) + 1
+            summary = await reindex_stale_notes(database, ai, telegram=telegram)
+            LOGGER.info(
+                "Content re-read waiting=%s reanalyzed=%s", len(due), summary.reanalyzed
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            LOGGER.exception("Content re-read failed")
 
 
 async def _download_cache_cleanup_loop(download_cache: DownloadCache) -> None:
@@ -1552,12 +1664,50 @@ def _now_time_label() -> str:
     return re.sub(r"^(?:今天|明天|後天|\d+月\d+日)", "", format_due_at(datetime.now(TAIPEI)))
 
 
-async def _push_reminder(line: LineClient, delivery: dict, settings: Settings) -> None:
+# r162: a reminder sent this much after its time says so.
+LATE_AFTER = timedelta(minutes=5)
+
+
+def _late_note(available_at: object) -> str:
+    """r162: '' or 「…」 for a delivery going out
+    late -- the Pi was off or restarting, or the network down, when it was
+    due (item 5 of the open-source comparison: AstrBot drops a missed one;
+    Nota sends it, and now says how late). The cause is not guessed."""
+
+    if available_at is None:
+        return ""
+    late_ms = _queue_delay_milliseconds(available_at)
+    if late_ms < LATE_AFTER.total_seconds() * 1000:
+        return ""
+    if isinstance(available_at, datetime):
+        scheduled = available_at
+    else:
+        scheduled = datetime.fromisoformat(str(available_at).replace("Z", "+00:00"))
+    if scheduled.tzinfo is None:
+        scheduled = scheduled.replace(tzinfo=UTC)
+    minutes = int(late_ms // 60_000)
+    if minutes < 60:
+        late = f"{minutes} 分鐘"
+    elif minutes < 24 * 60:
+        late = f"{minutes // 60} 小時" + (f" {minutes % 60} 分" if minutes % 60 else "")
+    else:
+        hours = minutes // 60
+        late = f"{hours // 24} 天" + (f" {hours % 24} 小時" if hours % 24 else "")
+    return f"原本是{format_due_at(scheduled.astimezone(TAIPEI))}，晚了 {late}"
+
+
+async def _push_reminder(
+    line: LineClient, delivery: dict, settings: Settings
+) -> tuple[dict | None, str]:
     """r107: a due reminder goes out as the 「…」 card. Its text stays
     the altText, and is what is sent when LINE refuses the card (400); any
-    other failure is left to the delivery retry, same key, as before."""
+    other failure is left to the delivery retry, same key, as before.
+    r162: one going out late says when it was due. r173: what LINE answered,
+    and the words, so a reply to the reminder can be read with it."""
 
-    text = str(delivery["payload"]["text"])
+    words = str(delivery["payload"]["text"])
+    late = _late_note(delivery.get("available_at"))
+    text = f"{words}\n（{late}）" if late else words
     retry_key = delivery["idempotency_key"]
     # r115: a repeating reminder's delivery names its series.
     rule = RepeatRule.from_dict(delivery["payload"].get("repeat"))
@@ -1565,9 +1715,10 @@ async def _push_reminder(line: LineClient, delivery: dict, settings: Settings) -
     card = None
     try:
         card = cards.reminder_due(
-            text=text,
+            text=words,
             time_label=_now_time_label(),
-            snooze=cards.snooze_content(text),
+            snooze=cards.snooze_content(words),
+            late=late,
             icon_base=settings.public_base_url,
             repeat=rule.label() if rule else "",
             reminder_id=int(series_id) if rule and series_id is not None else None,
@@ -1576,15 +1727,15 @@ async def _push_reminder(line: LineClient, delivery: dict, settings: Settings) -
         LOGGER.warning("Could not build the reminder card; sending the text", exc_info=True)
     if card is not None and cards.card_fits(card) and hasattr(line, "push_flex"):
         try:
-            await line.push_flex(
+            sent = await line.push_flex(
                 delivery["user_id"], cards.flex_message(text, card), retry_key=retry_key
             )
-            return
+            return sent, text
         except LineApiError as error:
             if error.status_code != 400:
                 raise
             LOGGER.warning("LINE refused the reminder card; sending the text")
-    await line.push_text(delivery["user_id"], text, retry_key=retry_key)
+    return await line.push_text(delivery["user_id"], text, retry_key=retry_key), text
 
 
 async def _reminder_loop(
@@ -1654,14 +1805,19 @@ async def _reminder_loop(
                         if isinstance(item, dict)
                     ]
                     if mentions and str(delivery["user_id"]).startswith(("C", "R")):
-                        await line.push_text_with_mentions(
+                        late = _late_note(delivery.get("available_at"))
+                        said = str(delivery["payload"]["text"]) + (
+                            f"\n（{late}）" if late else "")
+                        sent = await line.push_text_with_mentions(
                             delivery["user_id"],
-                            str(delivery["payload"]["text"]),
+                            said,
                             mentions,
                             retry_key=delivery["idempotency_key"],
                         )
                     else:
-                        await _push_reminder(line, delivery, settings)
+                        sent, said = await _push_reminder(line, delivery, settings)
+                    # r173: a reply quoting the reminder is read with it.
+                    sent_messages.remember(database, str(delivery["user_id"]), sent, [said])
             except asyncio.CancelledError:
                 database.fail_delivery(
                     delivery["id"],
@@ -1695,6 +1851,14 @@ async def _storage_cleanup_loop(
     *,
     wake_event: asyncio.Event | None = None,
 ) -> None:
+    # r167: originals Telegram refused to delete (over 48 hours old) had
+    # failed for good; delete_message overwrites those now.
+    try:
+        requeued = database.requeue_refused_storage_deletions()
+        if requeued:
+            LOGGER.warning("Queued again %s originals Telegram had refused to delete", requeued)
+    except Exception:
+        LOGGER.exception("Could not queue the refused originals again")
     while True:
         try:
             deletion = database.claim_next_storage_deletion(
@@ -1758,6 +1922,14 @@ async def _run_index_maintenance(
     reanalyzed_total = 0
     scanned = 0
     summary = None
+    # r169: failed notes that kept the user's words become searchable first,
+    # so this same pass indexes them.
+    try:
+        recovered = await asyncio.to_thread(recover_kept_words, database)
+        if recovered:
+            LOGGER.warning("Made %s failed notes searchable by their own words", recovered)
+    except Exception:
+        LOGGER.exception("Could not recover the failed notes that kept their words")
     try:
         while True:
             while getattr(ai, "embedding_request_in_flight", False) or await asyncio.to_thread(
